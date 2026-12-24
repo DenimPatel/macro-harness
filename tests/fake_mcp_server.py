@@ -99,6 +99,20 @@ def main():
         message = json.loads(line)
         if message.get("id") is None:
             continue  # a notification needs no reply
+        if mode == "pingcollision" and message.get("method") == "tools/call":
+            # Issue #34: distractors before the real reply -- a notification
+            # (no id), a stale reply (wrong id), and a server-initiated
+            # request reusing the pending id. None is the reply.
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0", "method": "notifications/progress",
+                "params": {"progress": 0}}) + "\n")
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0", "id": 999999,
+                "result": {"content": [{"type": "text", "text": "stale"}]}}) + "\n")
+            sys.stdout.write(json.dumps({
+                "jsonrpc": "2.0", "id": message.get("id"),
+                "method": "ping", "params": {}}) + "\n")
+            sys.stdout.flush()
         sys.stdout.write(json.dumps(respond(message)) + "\n")
         sys.stdout.flush()
 

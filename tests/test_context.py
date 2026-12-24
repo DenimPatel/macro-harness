@@ -301,6 +301,77 @@ class AccountingTests(unittest.TestCase):
         self.assertEqual(accounting.prompt_tokens, 10)
         self.assertEqual(accounting.completion_tokens, 10)
 
+    def test_non_dict_usage_falls_back_to_the_estimate(self):
+        # Issue #27: ["x"] / "str" / 42 used to raise AttributeError in
+        # Accounting.add (usage.get on a non-dict). Treat as missing.
+        for usage in (["x"], "str", 42, 5.5, True):
+            with self.subTest(usage=usage):
+                accounting = context.Accounting()
+                accounting.add(usage, [{"role": "user", "content": "a" * 40}],
+                               assistant("b" * 40))
+                self.assertEqual(
+                    (accounting.prompt_tokens, accounting.completion_tokens),
+                    (10, 10))
+                self.assertEqual(accounting.last_prompt, 10)
+
+    def test_non_int_prompt_tokens_fall_back_to_the_estimate(self):
+        # Issue #27: "5" used to raise TypeError, True counted as 1,
+        # 5.5 corrupted the totals. Non-int / bool prompt_tokens is
+        # treated as missing usage, so the estimate is used instead.
+        for usage in ({"prompt_tokens": "5"}, {"prompt_tokens": 5.5},
+                      {"prompt_tokens": 5.0}, {"prompt_tokens": True},
+                      {"prompt_tokens": False}):
+            with self.subTest(usage=usage):
+                accounting = context.Accounting()
+                accounting.add(usage, [{"role": "user", "content": "a" * 40}],
+                               assistant("b" * 40))
+                self.assertEqual(
+                    (accounting.prompt_tokens, accounting.completion_tokens),
+                    (10, 10))
+                self.assertEqual(accounting.last_prompt, 10)
+
+    def test_negative_prompt_tokens_fall_back_to_the_estimate(self):
+        # Issue #27: -100 used to drive the total negative.
+        accounting = context.Accounting()
+        accounting.add({"prompt_tokens": -100, "completion_tokens": 2},
+                       [{"role": "user", "content": "a" * 40}],
+                       assistant("b" * 40))
+        self.assertEqual(
+            (accounting.prompt_tokens, accounting.completion_tokens), (10, 10))
+        self.assertEqual(accounting.total, 20)
+
+    def test_invalid_completion_tokens_fall_back_to_the_estimate(self):
+        # Issue #27: an invalid completion_tokens invalidates the whole
+        # usage payload; nothing invalid is added and the estimate wins.
+        for usage in ({"prompt_tokens": 100, "completion_tokens": "20"},
+                      {"prompt_tokens": 100, "completion_tokens": -1},
+                      {"prompt_tokens": 100, "completion_tokens": True},
+                      {"prompt_tokens": 100, "completion_tokens": 2.5}):
+            with self.subTest(usage=usage):
+                accounting = context.Accounting()
+                accounting.add(usage, [{"role": "user", "content": "a" * 40}],
+                               assistant("b" * 40))
+                self.assertEqual(
+                    (accounting.prompt_tokens, accounting.completion_tokens),
+                    (10, 10))
+
+    def test_zero_and_missing_completion_tokens_are_valid_usage(self):
+        # Backward compat: 0 is a valid count (not missing), and a
+        # missing completion_tokens counts as 0, as before.
+        accounting = context.Accounting()
+        accounting.add({"prompt_tokens": 0, "completion_tokens": 0},
+                       [{"role": "user", "content": "a" * 40}],
+                       assistant("b" * 40))
+        self.assertEqual(
+            (accounting.prompt_tokens, accounting.completion_tokens), (0, 0))
+        self.assertEqual(accounting.last_prompt, 0)
+        accounting = context.Accounting()
+        accounting.add({"prompt_tokens": 100},
+                       [{"role": "user", "content": "a" * 40}],
+                       assistant("b" * 40))
+        self.assertEqual(
+            (accounting.prompt_tokens, accounting.completion_tokens), (100, 0))
+
     def test_cost_is_reported_for_known_models_only(self):
         accounting = context.Accounting("deepseek-chat")
         accounting.prompt_tokens, accounting.completion_tokens = 1_000_000, 1_000_000

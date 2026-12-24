@@ -25,12 +25,37 @@ class ModelError(Exception):
         self.retry_after = retry_after
 
 
+def sanitize_usage(usage):
+    """Return ``usage`` if it is usable provider usage, else ``{}``.
+
+    Issue #27: provider usage arrives unvalidated and used to crash or
+    corrupt ``Accounting.add`` (``["x"]`` -> AttributeError, ``"5"`` ->
+    TypeError, ``-100`` -> negative totals, ``True`` counted as 1).
+    Invalid usage is treated as missing, so callers fall back to the
+    token estimate and nothing invalid is ever added. A payload is
+    usable only when it is a dict whose ``prompt_tokens`` is a
+    non-negative ``int`` (bools excluded) and whose
+    ``completion_tokens``, when present and not ``None``, is likewise
+    a non-negative ``int``; a missing/``None`` completion count is 0,
+    as ``Accounting`` has always treated it.
+    """
+    if not isinstance(usage, dict):
+        return {}
+    prompt = usage.get("prompt_tokens")
+    if prompt is None or type(prompt) is not int or prompt < 0:
+        return {}
+    completion = usage.get("completion_tokens")
+    if completion is not None and (type(completion) is not int or completion < 0):
+        return {}
+    return usage
+
+
 class Completion:
     """What a model call returns: the assistant message, verbatim, plus usage."""
 
     def __init__(self, message, usage=None):
         self.message = message
-        self.usage = usage or {}
+        self.usage = sanitize_usage(usage)
 
 
 MAX_RETRY_AFTER = 60.0
@@ -157,6 +182,18 @@ def merge_tool_call(calls, part):
         target["function"]["arguments"] += function["arguments"]
 
 
+def _chunk_error_message(error):
+    """Human-readable text for a chunk's top-level ``error`` value."""
+    if isinstance(error, dict):
+        message = error.get("message")
+        if isinstance(message, str) and message:
+            return message
+        return json.dumps(error)[:400]
+    if isinstance(error, str):
+        return error
+    return json.dumps(error)[:400]
+
+
 def assemble_message(chunks, on_text=None):
     """Fold SSE chunks into one assistant message.
 
@@ -167,16 +204,28 @@ def assemble_message(chunks, on_text=None):
     calls = []
     usage = {}
     saw_valid = False
+    emitted = False
     for chunk in chunks:
         if not isinstance(chunk, dict):
             continue
+        if chunk.get("error"):
+            raise ModelError(
+                "model stream error: %s" % _chunk_error_message(chunk["error"]),
+                retryable=not emitted)
         saw_valid = True
         if chunk.get("usage"):
-            usage = chunk["usage"]
+            # Issue #27: keep the last *valid* usage; an invalid chunk
+            # payload is treated as missing rather than clobbering a
+            # good one or reaching Accounting.
+            sanitized = sanitize_usage(chunk["usage"])
+            if sanitized:
+                usage = sanitized
         choices = chunk.get("choices") or []
         if not isinstance(choices, list):
             raise ModelError("model returned non-list choices: %r" % (choices,))
-        for choice in choices:
+        # Only the first choice is the completion; later choices (when a
+        # provider sends n > 1) must not corrupt its text or tool calls.
+        for choice in choices[:1]:
             if not isinstance(choice, dict):
                 continue
             delta = choice.get("delta") or {}
@@ -185,6 +234,7 @@ def assemble_message(chunks, on_text=None):
             text = _delta_text(delta.get("content"))
             if text:
                 message["content"] += text
+                emitted = True
                 if on_text is not None:
                     on_text(text)
             for part in _delta_tool_calls(delta):
@@ -305,14 +355,23 @@ class Model:
                         continue
                     if not isinstance(chunk, dict):
                         continue
+                    if chunk.get("error"):
+                        raise ModelError(
+                            "model stream error: %s"
+                            % _chunk_error_message(chunk["error"]),
+                            retryable=not emitted)
                     saw_valid = True
                     if chunk.get("usage"):
-                        usage = chunk["usage"]
+                        sanitized = sanitize_usage(chunk["usage"])
+                        if sanitized:
+                            usage = sanitized
                     choices = chunk.get("choices") or []
                     if not isinstance(choices, list):
                         raise ModelError(
                             "model returned non-list choices: %r" % (choices,))
-                    for choice in choices:
+                    # Only the first choice is the completion; later
+                    # choices must not corrupt its text or tool calls.
+                    for choice in choices[:1]:
                         if not isinstance(choice, dict):
                             continue
                         delta = choice.get("delta") or {}

@@ -52,6 +52,55 @@ DEFAULT_RULES = [
 class PolicyError(Exception):
     pass
 
+# Issue #25: variables that steer the dynamic loader / interpreter startup.
+# Passing one through to a child (``LD_PRELOAD=/tmp/evil.so``) hijacks code
+# loading in that child, so env_allow may never name one. ``DYLD_*`` is a
+# family (DYLD_INSERT_LIBRARIES, DYLD_LIBRARY_PATH, ...); ``LD_*`` is the
+# same family on Linux/glibc (LD_PRELOAD, LD_LIBRARY_PATH, LD_DEBUG, ...).
+ENV_LOADER_VARIABLES = frozenset((
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONSTARTUP",
+    "NODE_OPTIONS",
+))
+ENV_LOADER_PREFIXES = ("LD_", "DYLD_")
+
+
+def is_loader_variable(name):
+    """True for loader/interpreter variables env_allow must never pass."""
+    if not isinstance(name, str):
+        return False
+    upper = name.upper()
+    return upper in ENV_LOADER_VARIABLES or upper.startswith(ENV_LOADER_PREFIXES)
+
+
+def env_allow_entry_problem(item):
+    """Why an env_allow entry is unacceptable, or None if it is fine."""
+    if (not item or "=" in item or "\x00" in item
+            or any(char.isspace() for char in item)):
+        return ("must be a non-empty variable name without '=', "
+                "whitespace or newlines")
+    if is_loader_variable(item):
+        return "loader/interpreter variables cannot be passed to children"
+    return None
+
+
+def validate_env_allow(env_allow, source="env_allow"):
+    """Reject bad env_allow entries with a PolicyError naming the entry."""
+    for item in env_allow:
+        if not isinstance(item, str):
+            raise PolicyError(
+                "%s has invalid 'env_allow' entry %r: must be a string"
+                % (source, item))
+        problem = env_allow_entry_problem(item)
+        if problem:
+            # Name the entry both raw and repr'd: raw keeps a plain
+            # ``assertIn(entry, ...)`` true, repr keeps whitespace /
+            # newline entries readable (and unambiguous) in the message.
+            raise PolicyError(
+                "%s has invalid 'env_allow' entry %s (%r): %s"
+                % (source, item, item, problem))
+    return tuple(env_allow)
+
+
 
 class Decision:
     """The outcome of one authorization, kept so the log can explain itself."""
@@ -96,13 +145,13 @@ def ensure_policy(state_dir):
     return path
 
 
-def load_policy(path):
-    """Strict on shape: a policy we cannot parse is a policy we do not run."""
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, json.JSONDecodeError) as error:
-        raise PolicyError("cannot read %s: %s" % (path, error))
+def _read_policy_bytes(path):
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def _parse_policy(data, path):
+    """Validate a decoded policy object. Strict on shape (see load_policy)."""
     if not isinstance(data, dict):
         raise PolicyError("%s must contain a JSON object" % path)
     # Issue #11: a present version must be exactly int 1 (bool/float/str
@@ -117,6 +166,9 @@ def load_policy(path):
                 or not all(isinstance(item, str) for item in env_allow)):
             raise PolicyError(
                 "%s has invalid 'env_allow': must be a list of strings" % path)
+        # Issue #25: empty / "=" / whitespace / loader entries are
+        # rejected here, at load time, naming the offending entry.
+        validate_env_allow(env_allow, source=path)
     rules = data.get("rules")
     if not isinstance(rules, list):
         raise PolicyError("%s must have a 'rules' list" % path)
@@ -132,14 +184,67 @@ def load_policy(path):
     return data
 
 
+def _policy_from_bytes(raw, path):
+    """Parse and validate policy bytes already read from ``path``."""
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise PolicyError("cannot read %s: %s" % (path, error))
+    return _parse_policy(data, path)
+
+
+def load_policy(path):
+    """Strict on shape: a policy we cannot parse is a policy we do not run."""
+    try:
+        raw = _read_policy_bytes(path)
+    except OSError as error:
+        raise PolicyError("cannot read %s: %s" % (path, error))
+    return _policy_from_bytes(raw, path)
+
+
+def load_policy_with_digest(path):
+    """Read ``path`` once; return ``(policy, digest)`` from those same bytes.
+
+    Issue #29: digesting, parsing and trusting must not be three separate
+    reads of policy.json, or a swapped file can be shown under one digest
+    and trusted under another.
+    """
+    try:
+        raw = _read_policy_bytes(path)
+    except OSError as error:
+        raise PolicyError("cannot read %s: %s" % (path, error))
+    return _policy_from_bytes(raw, path), hashlib.sha256(raw).hexdigest()
+
+
 def policy_digest(path):
-    with open(path, "rb") as handle:
-        return hashlib.sha256(handle.read()).hexdigest()
+    return hashlib.sha256(_read_policy_bytes(path)).hexdigest()
 
 
-def mark_trusted(state_dir, path):
+def mark_trusted(state_dir, path, digest=None, **kwargs):
+    """Record ``path`` as trusted in ``state_dir/trusted.json``.
+
+    Issue #29: when ``digest`` is given it is recorded verbatim and the
+    policy file is not re-read, so the digest trusted is the digest of the
+    bytes that were parsed and shown to the user. Without a digest the
+    current file is read once (backward-compatible behaviour, used after
+    this process has just written the policy itself). ``policy_sha256``
+    and ``sha256`` are accepted as aliases for ``digest``; bytes are
+    hashed to their hex digest.
+    """
+    if digest is None:
+        for alias in ("policy_sha256", "sha256"):
+            if alias in kwargs:
+                digest = kwargs.pop(alias)
+                break
+    if kwargs:
+        raise TypeError("mark_trusted() got unexpected keyword argument(s): %s"
+                        % ", ".join(sorted(kwargs)))
+    if digest is None:
+        digest = policy_digest(path)
+    elif isinstance(digest, (bytes, bytearray)):
+        digest = hashlib.sha256(bytes(digest)).hexdigest()
     with open(os.path.join(state_dir, "trusted.json"), "w", encoding="utf-8") as handle:
-        json.dump({"policy_sha256": policy_digest(path)}, handle)
+        json.dump({"policy_sha256": digest}, handle)
 
 
 def _default_trust_prompt(question):
@@ -156,8 +261,21 @@ def trust_policy(state_dir, path, prompt_fn=None, interactive=True, out=print):
     The policy file lives inside the workspace, so a cloned repository could
     ship a permissive one. Printing every rule once, before it is used, is the
     mitigation: silent trust is the thing to avoid, not trust itself.
+
+    Returns the parsed policy, parsed from the same single read whose
+    digest is compared with (and, on acceptance, recorded in) trusted.json,
+    so callers must use the returned policy rather than re-reading the file.
     """
-    digest = policy_digest(path)
+    # Issue #29: read the policy bytes once. The digest compared with
+    # trusted.json, the policy validated below, the rules shown at the
+    # prompt and the digest recorded by mark_trusted all come from these
+    # same bytes, so a policy swapped in between cannot be silently
+    # trusted under the digest of the policy the user saw.
+    try:
+        raw = _read_policy_bytes(path)
+    except OSError as error:
+        raise PolicyError("cannot read %s: %s" % (path, error))
+    digest = hashlib.sha256(raw).hexdigest()
     trusted_file = os.path.join(state_dir, "trusted.json")
     trusted = {}
     if os.path.exists(trusted_file):
@@ -173,18 +291,25 @@ def trust_policy(state_dir, path, prompt_fn=None, interactive=True, out=print):
         trusted = {}
     # Validate the policy before honouring a remembered digest: a matching
     # trusted entry must never let a malformed policy through unchecked.
-    rules = load_policy(path)["rules"]
+    policy = _policy_from_bytes(raw, path)
+    rules = policy["rules"]
     if trusted.get("policy_sha256") == digest:
-        return
+        return policy
     out("policy: %s defines %d rule(s):" % (path, len(rules)))
     for rule in rules:
         out("  %-5s %-30s %s" % (rule["verb"], rule["tool"], rule["arg"]))
+    # Issue #25: env_allow widens what run_bash children inherit, so it
+    # must be visible in the trust prompt, not just the rules.
+    env_allow = policy.get("env_allow") or []
+    if env_allow:
+        out("  env_allow: %s" % ", ".join(env_allow))
     if not interactive:
         raise PolicyError("policy is not trusted and there is nobody to ask; "
                           "run once interactively to accept it")
     if not (prompt_fn or _default_trust_prompt)("trust this policy?"):
         raise PolicyError("policy not trusted")
-    mark_trusted(state_dir, path)
+    mark_trusted(state_dir, path, digest=digest)
+    return policy
 
 
 def primary_arg(tool, arguments):

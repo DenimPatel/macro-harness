@@ -211,6 +211,115 @@ class AutoCompactFailureTests(unittest.TestCase):
         # only the new user turn and the reply were appended
         self.assertEqual(harness.messages[:-2], before)
 
+    def _counting_harness(self, main_replies, summarizer):
+        """Harness whose model counts summarizer vs main calls separately.
+
+        ``summarizer`` is a callable(request_messages) -> Completion/message
+        or raises; it is invoked for the SUMMARY_PROMPT request only.
+        """
+        from macroharness.model import Completion
+
+        harness, _model, out = build_harness(self.root, [])
+        counter = {"summarizer": 0, "main": 0}
+        queue = list(main_replies)
+
+        class CountingModel:
+            def complete(self, messages, tools, on_text=None):
+                if messages and messages[0].get("content") == context.SUMMARY_PROMPT:
+                    counter["summarizer"] += 1
+                    return summarizer(messages)
+                counter["main"] += 1
+                return Completion(dict(queue.pop(0)), {})
+
+        harness.model = CountingModel()
+        return harness, counter, out
+
+    def _seed_huge(self, harness, count=10):
+        harness.messages = [{"role": "system", "content": "sys"}] + [
+            {"role": "user" if i % 2 == 0 else "assistant",
+             "content": "x" * 100000} for i in range(count)]
+        self.assertGreater(context.estimate_tokens(harness.messages),
+                           context.COMPACT_AT)
+
+    def test_failed_auto_compact_is_not_retried_within_a_turn(self):
+        # Issue #35 criterion 1: a 3-step turn over the limit with a
+        # failing summarizer makes at most 1 summarizer call.
+        def failing(_messages):
+            raise ModelError("summarizer down")
+
+        harness, counter, out = self._counting_harness([
+            assistant(tool_calls=[call("read_file", {"path": "missing.txt"},
+                                       call_id="c1")]),
+            assistant(tool_calls=[call("read_file", {"path": "missing.txt"},
+                                       call_id="c2")]),
+            assistant("done"),
+        ], failing)
+        self._seed_huge(harness)
+        reply = harness.run_user_turn("hello")
+        self.assertEqual(reply, "done")
+        self.assertEqual(counter["main"], 3)
+        self.assertEqual(counter["summarizer"], 1)
+        self.assertEqual(out.text.count("[compact: skipped"), 1)
+
+    def test_failed_auto_compact_retries_on_a_later_turn_when_count_changed(self):
+        # Issue #35 criterion 1 (second half): the throttle is keyed by
+        # message count, so a later turn (count has grown) may retry once.
+        def failing(_messages):
+            raise ModelError("summarizer down")
+
+        harness, counter, _out = self._counting_harness([
+            assistant(tool_calls=[call("read_file", {"path": "missing.txt"},
+                                       call_id="c1")]),
+            assistant("done"),
+            assistant("done again"),
+        ], failing)
+        self._seed_huge(harness)
+        harness.run_user_turn("hello")
+        self.assertEqual(counter["summarizer"], 1)
+        # Second turn: message count changed since the failure, so the
+        # auto-compact is attempted exactly once more.
+        harness.run_user_turn("again")
+        self.assertEqual(counter["summarizer"], 2)
+        self.assertEqual(counter["main"], 3)
+
+    def test_manual_compact_still_attempts_after_failed_auto_compact(self):
+        # Issue #35 criterion 2: /compact (compact_context) bypasses the
+        # auto-compact throttle, even in the same turn / at the same count.
+        def failing(_messages):
+            raise ModelError("summarizer down")
+
+        harness, counter, out = self._counting_harness(
+            [assistant("done")], failing)
+        self._seed_huge(harness)
+        harness.run_user_turn("hello")
+        self.assertEqual(counter["summarizer"], 1)
+        # Manual attempt at the (now larger) count still goes through.
+        harness.compact_context()
+        self.assertEqual(counter["summarizer"], 2)
+        self.assertIn("[compact: skipped", out.text)
+
+    def test_successful_auto_compact_is_unchanged(self):
+        # Issue #35 criterion 2: a successful auto-compact still folds,
+        # logs one compact event, and is not throttled.
+        from macroharness.model import Completion
+
+        def succeeding(_messages):
+            return Completion(assistant("handover notes"), {})
+
+        harness, counter, out = self._counting_harness(
+            [assistant("main reply")], succeeding)
+        self._seed_huge(harness)
+        before_count = len(harness.messages)
+        reply = harness.run_user_turn("hello")
+        self.assertEqual(reply, "main reply")
+        self.assertEqual(counter["summarizer"], 1)
+        self.assertEqual(counter["main"], 1)
+        events = [e for e in harness.session.events() if e.get("t") == "compact"]
+        self.assertEqual(len(events), 1)
+        self.assertIn("handover notes", harness.messages[1]["content"])
+        self.assertLess(len(harness.messages), before_count + 2)
+        self.assertIn("[compact: folded", out.text)
+
 
 class ParallelToolTests(unittest.TestCase):
     def setUp(self):

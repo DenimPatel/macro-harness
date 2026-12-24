@@ -13,7 +13,7 @@ import subprocess
 import threading
 import time
 
-from .permissions import PolicyError
+from .permissions import PolicyError, env_allow_entry_problem, validate_env_allow
 
 MAX_TOOL_OUTPUT = 8000
 # Issue #24: bound memory before the downstream truncate() in loop.py.
@@ -111,6 +111,10 @@ class Containment:
             if not isinstance(item, str):
                 raise PolicyError(
                     "env_allow entries must be strings, got %r" % (item,))
+        # Issue #25: defense in depth -- Containment is constructed
+        # directly in tests/embeddings too, so it refuses the same
+        # empty / "=" / whitespace / loader entries load_policy does.
+        validate_env_allow(env_allow)
         self.env_allow = env_allow
 
     def resolve(self, path):
@@ -122,6 +126,10 @@ class Containment:
     def env(self):
         env = {key: os.environ[key] for key in ENV_ALLOW if key in os.environ}
         for key in self.env_allow:
+            # Issue #25: never hand a loader (or malformed) name to a
+            # child, even if env_allow was mutated after construction.
+            if not isinstance(key, str) or env_allow_entry_problem(key):
+                continue
             if key in os.environ:
                 env[key] = os.environ[key]
         return env

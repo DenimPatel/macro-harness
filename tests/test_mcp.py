@@ -210,6 +210,15 @@ class McpTests(unittest.TestCase):
             any(line.startswith("mcp:") and "collision" in line
                 and "a__b__c" in line for line in lines), lines)
 
+    def test_server_request_with_pending_id_is_not_mistaken_for_reply(self):
+        # Issue #34: a server-initiated request (id + method) reusing the
+        # pending id, plus a notification and a stale reply, before the
+        # real reply must not be mistaken for it; the real text wins.
+        server = McpServer("srv", fake_server_config("pingcollision"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
+
     def test_no_leaked_process_after_close(self):
         server = McpServer("flood", fake_server_config("flood"), self.root, timeout=5)
         server.start()

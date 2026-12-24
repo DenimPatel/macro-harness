@@ -12,7 +12,7 @@ boundary exists.
 
 import json
 
-from .model import ModelError
+from .model import ModelError, sanitize_usage
 
 CHARS_PER_TOKEN = 4
 CONTEXT_LIMIT = 64_000
@@ -99,10 +99,15 @@ class Accounting:
 
     def add(self, usage, request_messages, reply=None):
         self.calls += 1
-        if usage and usage.get("prompt_tokens") is not None:
-            self.prompt_tokens += usage.get("prompt_tokens") or 0
+        # Issue #27: validate provider usage before trusting it.
+        # Non-dict, non-int, bool or negative counts are treated as
+        # missing usage, so the estimate below is used and nothing
+        # invalid is added. Valid provider usage still wins.
+        usage = sanitize_usage(usage)
+        if usage:
+            self.prompt_tokens += usage["prompt_tokens"]
             self.completion_tokens += usage.get("completion_tokens") or 0
-            self.last_prompt = usage.get("prompt_tokens") or 0
+            self.last_prompt = usage["prompt_tokens"]
             return
         self.last_prompt = estimate_tokens(request_messages)
         self.prompt_tokens += self.last_prompt

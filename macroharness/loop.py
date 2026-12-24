@@ -67,6 +67,14 @@ class Harness:
         self.last_reply = ""
         self.last_steps = 0
         self.last_turn_tokens = 0
+        # Auto-compact throttle (issue #35): message count at the last
+        # failed auto-compact, and whether it already failed this turn.
+        # A failed fold is not retried on later steps of the same turn
+        # (the count grows every tool step, so count alone would retry
+        # every step); it is retried on a later turn once the count has
+        # changed since the failure. Manual /compact bypasses this.
+        self._auto_compact_failed_at = None
+        self._auto_compact_failed_this_turn = False
 
         self.messages = session.messages()
         if not self.messages:
@@ -80,6 +88,10 @@ class Harness:
     def run_user_turn(self, user_text):
         """micro's outer loop body, plus budget, accounting and compaction."""
         start_tokens = self.accounting.total
+        self._auto_compact_failed_this_turn = False
+        if (self._auto_compact_failed_at is not None
+                and len(self.messages) != self._auto_compact_failed_at):
+            self._auto_compact_failed_at = None
         self.messages.append({"role": "user", "content": user_text})
         self.session.append({"t": "user", "text": user_text})
         reply = None
@@ -93,7 +105,9 @@ class Harness:
                 reply = "[stopped: token budget reached (%d/%d)]" % (
                     self.accounting.total, self.budget)
                 break
-            if context.estimate_tokens(self.messages) > context.COMPACT_AT:
+            if (context.estimate_tokens(self.messages) > context.COMPACT_AT
+                    and not self._auto_compact_failed_this_turn
+                    and len(self.messages) != self._auto_compact_failed_at):
                 self.compact_context()
 
             completion = self.model.complete(
@@ -282,11 +296,17 @@ class Harness:
                 self.messages, self.model, self.accounting, budget=self.budget)
         except Exception as error:  # compaction must never crash the turn
             self.out("[compact: failed (%s); continuing uncompacted]" % error)
+            self._auto_compact_failed_at = len(self.messages)
+            self._auto_compact_failed_this_turn = True
             return None
         if event is None:
             self.out("[compact: skipped (nothing safe to fold, summarizer "
                      "failed, or summary not shorter than the folded text)]")
+            self._auto_compact_failed_at = len(self.messages)
+            self._auto_compact_failed_this_turn = True
             return None
+        self._auto_compact_failed_at = None
+        self._auto_compact_failed_this_turn = False
         self.messages = messages
         self.session.append(event)
         self.out("[compact: folded %d messages, ~%d -> ~%d tokens]"

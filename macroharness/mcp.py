@@ -171,12 +171,18 @@ class McpServer:
                                 "while waiting for %s" % method))
                         if not isinstance(message, dict):
                             continue
-                        if message.get("id") == request_id:
+                        if message.get("id") == request_id and "method" not in message:
                             break
                     else:
                         continue
                 if not isinstance(message, dict):
                     continue  # non-object line; not a JSON-RPC message
+                if "method" in message:
+                    # Issue #34: a server-initiated request (it carries a
+                    # method) is not a reply, even when its id collides
+                    # with the pending request id. Skip it and keep
+                    # waiting for the real reply.
+                    continue
                 if message.get("id") != request_id:
                     continue  # a notification or a stale reply
                 if message.get("error"):

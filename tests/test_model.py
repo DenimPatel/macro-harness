@@ -201,6 +201,28 @@ class AssembleTests(unittest.TestCase):
             [{"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}])
         self.assertEqual(usage["prompt_tokens"], 5)
 
+    def test_invalid_usage_chunks_are_treated_as_missing(self):
+        # Issue #27: non-dict / non-int / bool / negative usage in a
+        # chunk must not propagate to Accounting; it becomes {}.
+        for usage in (["x"], "str", {"prompt_tokens": "5"},
+                      {"prompt_tokens": -1}, {"prompt_tokens": True},
+                      {"prompt_tokens": 5.5},
+                      {"prompt_tokens": 100, "completion_tokens": "20"}):
+            with self.subTest(usage=usage):
+                _message, captured = model_mod.assemble_message(
+                    [{"choices": [], "usage": usage}])
+                self.assertEqual(captured, {})
+
+    def test_completion_invalid_usage_becomes_empty(self):
+        # Issue #27: Completion is the blocking path's usage carrier,
+        # so it must sanitise the same way assemble_message does.
+        for usage in (["x"], "str", {"prompt_tokens": "5"},
+                      {"prompt_tokens": -1}, {"prompt_tokens": True}):
+            with self.subTest(usage=usage):
+                completion = model_mod.Completion(
+                    {"role": "assistant", "content": ""}, usage)
+                self.assertEqual(completion.usage, {})
+
     def test_non_dict_chunks_are_skipped(self):
         chunks = [["not", "a", "dict"], "nope", 42, None,
                   {"choices": [{"delta": {"content": "ok"}}]}]
@@ -224,6 +246,43 @@ class AssembleTests(unittest.TestCase):
             model_mod.assemble_message([])
         with self.assertRaises(ModelError):
             model_mod.assemble_message([["garbage"], "garbage"])
+
+    def test_error_chunk_raises_model_error(self):
+        # Issue #36: a top-level error chunk must not be swallowed as
+        # an empty completion.
+        with self.assertRaises(ModelError) as caught:
+            model_mod.assemble_message([{"error": {"message": "boom"}}])
+        self.assertIn("boom", str(caught.exception))
+        # Nothing was emitted yet, so the call may be retried.
+        self.assertTrue(caught.exception.retryable)
+
+    def test_error_chunk_after_text_raises_non_retryable_model_error(self):
+        chunks = [{"choices": [{"delta": {"content": "hi"}}]},
+                  {"error": {"message": "boom"}}]
+        with self.assertRaises(ModelError) as caught:
+            model_mod.assemble_message(chunks)
+        self.assertIn("boom", str(caught.exception))
+        # Text was already emitted; retrying would duplicate it.
+        self.assertFalse(caught.exception.retryable)
+
+    def test_only_first_choice_is_used(self):
+        # Issue #36: a second choice must not corrupt the first one's
+        # text or tool call.
+        chunks = [{"choices": [
+            {"delta": {"content": "A1", "tool_calls": [
+                {"index": 0, "id": "a", "type": "function",
+                 "function": {"name": "read_file", "arguments": "{}"}}]}},
+            {"delta": {"content": "B2", "tool_calls": [
+                {"index": 0, "id": "b", "type": "function",
+                 "function": {"name": "read_file", "arguments": "{}"}}]}},
+        ]}]
+        message, _usage = model_mod.assemble_message(chunks)
+        self.assertEqual(message["content"], "A1")
+        self.assertEqual(len(message["tool_calls"]), 1)
+        call = message["tool_calls"][0]
+        self.assertEqual(call["id"], "a")
+        self.assertEqual(call["function"]["name"], "read_file")
+        self.assertEqual(call["function"]["arguments"], "{}")
 
     def test_on_text_sees_every_delta(self):
         seen = []
@@ -276,6 +335,23 @@ class StreamTests(unittest.TestCase):
         completion = client.complete([{"role": "user", "content": "x"}], [])
         self.assertEqual(completion.message["content"], "ok")
 
+    def test_stream_invalid_usage_is_treated_as_missing(self):
+        # Issue #27: the streaming client must not hand invalid usage
+        # (list / string-valued counts) to Accounting.
+        for usage_line in ('data: {"choices":[],"usage":["x"]}',
+                           'data: {"choices":[],"usage":"str"}',
+                           'data: {"choices":[],"usage":{"prompt_tokens":"5"}}',
+                           'data: {"choices":[],"usage":{"prompt_tokens":-1}}'):
+            with self.subTest(usage_line=usage_line):
+                client = self._stream_client([
+                    'data: {"choices":[{"delta":{"content":"ok"}}]}',
+                    usage_line,
+                    "data: [DONE]",
+                ])
+                completion = client.complete([{"role": "user", "content": "x"}], [])
+                self.assertEqual(completion.message["content"], "ok")
+                self.assertEqual(completion.usage, {})
+
     def test_stream_content_list_is_joined_into_text(self):
         client = self._stream_client([
             'data: {"choices":[{"delta":{"content":[{"type":"text","text":"hi"}]}}]}',
@@ -313,6 +389,51 @@ class StreamTests(unittest.TestCase):
         with self.assertRaises(ModelError) as caught:
             client.complete([{"role": "user", "content": "x"}], [])
         self.assertTrue(caught.exception.retryable)
+
+    def test_error_chunk_raises_retryable_model_error(self):
+        # Issue #36: an SSE error chunk must raise, not return an
+        # empty completion. Nothing emitted yet, so it is retryable.
+        client = self._stream_client([
+            'data: {"error":{"message":"boom"}}',
+            "data: [DONE]",
+        ])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertIn("boom", str(caught.exception))
+        self.assertTrue(caught.exception.retryable)
+
+    def test_error_chunk_after_text_raises_non_retryable_model_error(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"content":"hi"}}]}',
+            'data: {"error":{"message":"boom"}}',
+            "data: [DONE]",
+        ])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertIn("boom", str(caught.exception))
+        # Text was already emitted, so retrying would duplicate it.
+        self.assertFalse(caught.exception.retryable)
+
+    def test_only_first_choice_is_used_in_stream(self):
+        # Issue #36: a second choice must not corrupt the first one's
+        # text or tool call.
+        client = self._stream_client([
+            'data: {"choices":['
+            '{"delta":{"content":"A1","tool_calls":[{"index":0,"id":"a",'
+            '"type":"function","function":{"name":"read_file",'
+            '"arguments":"{}"}}]}},'
+            '{"delta":{"content":"B2","tool_calls":[{"index":0,"id":"b",'
+            '"type":"function","function":{"name":"read_file",'
+            '"arguments":"{}"}}]}}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "A1")
+        self.assertEqual(len(completion.message["tool_calls"]), 1)
+        call = completion.message["tool_calls"][0]
+        self.assertEqual(call["id"], "a")
+        self.assertEqual(call["function"]["name"], "read_file")
+        self.assertEqual(call["function"]["arguments"], "{}")
 
     def test_truncated_stream_without_done_raises_model_error(self):
         client = self._stream_client([
@@ -377,6 +498,20 @@ class BlockingTests(unittest.TestCase):
             {"choices": [{"message": {"role": "assistant", "content": None}}]})
         completion = client.complete([{"role": "user", "content": "x"}], [])
         self.assertEqual(completion.message["content"], "")
+
+    def test_blocking_invalid_usage_is_treated_as_missing(self):
+        # Issue #27: blocking payload usage goes through Completion;
+        # invalid shapes become {} instead of reaching Accounting.
+        for usage in (["x"], "str", {"prompt_tokens": "5"},
+                      {"prompt_tokens": -1}, {"prompt_tokens": True},
+                      {"prompt_tokens": 100, "completion_tokens": "20"}):
+            with self.subTest(usage=usage):
+                client = self._blocking_client(
+                    {"choices": [{"message": {"role": "assistant",
+                                              "content": "hi"}}],
+                     "usage": usage})
+                completion = client.complete([{"role": "user", "content": "x"}], [])
+                self.assertEqual(completion.usage, {})
 
     def test_blocking_string_content_is_kept_verbatim(self):
         client = self._blocking_client(

@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from macroharness import tools
+from macroharness.permissions import PolicyError
 
 
 class ToolTests(unittest.TestCase):
@@ -78,6 +79,31 @@ class ToolTests(unittest.TestCase):
         os.environ["MACRO_TEST_SECRET"] = "leaked"
         self.addCleanup(os.environ.pop, "MACRO_TEST_SECRET", None)
         self.assertNotIn("leaked", self.call("run_bash", command="echo $MACRO_TEST_SECRET"))
+
+    def test_containment_rejects_bad_env_allow_entries(self):
+        # Issue #25: Containment is the second gate (defense in depth);
+        # it must refuse the same entries load_policy refuses.
+        for bad in ("", "A=B", "A B", "A\nB", "LD_PRELOAD",
+                    "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+                    "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS"):
+            with self.subTest(entry=bad):
+                with self.assertRaises(PolicyError) as caught:
+                    tools.Containment(self.root, env_allow=[bad])
+                self.assertIn("env_allow", str(caught.exception))
+                self.assertIn(repr(bad), str(caught.exception))
+
+    def test_containment_env_never_passes_loader_variables(self):
+        # Issue #25: even if env_allow is mutated after construction,
+        # env() must not hand a loader variable to a child process.
+        containment = tools.Containment(self.root, env_allow=["MY_TOKEN"])
+        containment.env_allow = ("LD_PRELOAD", "PYTHONPATH", "MY_TOKEN")
+        with mock.patch.dict(os.environ, {"LD_PRELOAD": "/tmp/evil.so",
+                                          "PYTHONPATH": "/tmp/evil",
+                                          "MY_TOKEN": "ok"}, clear=False):
+            env = containment.env()
+        self.assertNotIn("LD_PRELOAD", env)
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertEqual(env.get("MY_TOKEN"), "ok")
 
     def test_bash_non_utf8_output_is_replaced_not_raised(self):
         command = (
