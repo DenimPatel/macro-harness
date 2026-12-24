@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+from tests.fake_model import Collector, ScriptedModel, assistant, build_harness, call
 from unittest import mock
 
 from macroharness import __main__ as cli
@@ -59,6 +60,25 @@ class BuildTests(unittest.TestCase):
             cli.build(self.args("--api-key-env", "MACRO_MISSING_KEY"),
                       trust_prompt=lambda _question: True, out=Collector())
         self.assertIn("MACRO_MISSING_KEY", str(caught.exception))
+
+    def test_missing_api_key_leaves_no_new_session_file(self):
+        # Issue #45: a failed build() must not leave an empty session
+        # file that later hides the real previous conversation.
+        os.environ.pop("MACRO_MISSING_KEY", None)
+        first = self.build()
+        first.run_user_turn("remember this")
+        first_id = first.session.id
+        first.close()
+        sessions_dir = os.path.join(self.root, ".macroharness", "sessions")
+        before = sorted(os.listdir(sessions_dir))
+        with self.assertRaises(PolicyError):
+            cli.build(self.args("--api-key-env", "MACRO_MISSING_KEY"),
+                      trust_prompt=lambda _question: True, out=Collector())
+        self.assertEqual(sorted(os.listdir(sessions_dir)), before)
+        # And "latest" still resolves to the real previous session.
+        resumed = self.build("--resume")
+        self.addCleanup(resumed.close)
+        self.assertEqual(resumed.session.id, first_id)
 
     def test_non_interactive_refuses_an_untrusted_policy(self):
         with self.assertRaises(PolicyError) as caught:
@@ -261,6 +281,248 @@ class Issue19Tests(unittest.TestCase):
         harness, _model, out = build_harness(self.root, [assistant("hi")])
         self.assertFalse(cli.meta(harness, "", out))
         self.assertFalse(cli.meta(harness, "   ", out))
+
+
+class Issue44Tests(unittest.TestCase):
+    """Issue #44: repl must close the harness exactly once even when an
+    exception or KeyboardInterrupt escapes the loop (orphaned MCP servers)."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = os.path.realpath(self.directory.name)
+
+    def test_repl_closes_harness_on_unexpected_exception(self):
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+        with mock.patch.object(harness, "close") as close, \
+                mock.patch.object(harness, "run_user_turn",
+                                  side_effect=RuntimeError("boom")), \
+                mock.patch("builtins.input", side_effect=["hi"]):
+            with self.assertRaises(RuntimeError):
+                cli.repl(harness, out=out)
+        close.assert_called_once_with()
+
+    def test_repl_closes_harness_on_keyboard_interrupt_in_meta(self):
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+        with mock.patch.object(harness, "close") as close, \
+                mock.patch.object(harness, "compact_context",
+                                  side_effect=KeyboardInterrupt), \
+                mock.patch("builtins.input", side_effect=["/compact"]):
+            with self.assertRaises(KeyboardInterrupt):
+                cli.repl(harness, out=out)
+        close.assert_called_once_with()
+
+    def test_repl_closes_harness_exactly_once_on_exit_and_eof(self):
+        for label, side_effect in (("exit", ["/exit"]),
+                                   ("eof", EOFError())):
+            with self.subTest(label=label):
+                harness, _model, out = build_harness(
+                    self.root, [assistant("hi")])
+                with mock.patch.object(harness, "close") as close, \
+                        mock.patch("builtins.input", side_effect=side_effect):
+                    cli.repl(harness, out=out)
+                close.assert_called_once_with()
+
+
+class Issue47Tests(unittest.TestCase):
+    """Issue #47: /help, unknown-command guidance, and the banner list."""
+
+    ALL_COMMANDS = ("/compact", "/tokens", "/session", "/rules",
+                    "/exit", "/quit", "/help")
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = os.path.realpath(self.directory.name)
+
+    def test_help_prints_all_meta_commands_including_quit(self):
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+        self.assertFalse(cli.meta(harness, "/help", out))
+        self.assertNotIn("unknown command", out.text)
+        for command in self.ALL_COMMANDS:
+            self.assertIn(command, out.text)
+
+    def test_unknown_command_prints_valid_list(self):
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+        self.assertFalse(cli.meta(harness, "/nonsense", out))
+        self.assertIn("unknown command /nonsense", out.text)
+        for command in self.ALL_COMMANDS:
+            self.assertIn(command, out.text)
+
+    def test_banner_includes_quit_and_help(self):
+        for command in self.ALL_COMMANDS:
+            self.assertIn(command, cli.BANNER)
+
+
+class Issue46Tests(unittest.TestCase):
+    """Issue #46: atomic mcp.json/.gitignore writes, non-UTF-8 mcp.json."""
+
+    def test_load_mcp_config_non_utf8_is_config_error_not_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mcp.json")
+            with open(path, "wb") as handle:
+                handle.write(b"\xff\xfe\x00bad")
+            with self.assertRaises(PolicyError) as caught:
+                cli.load_mcp_config(path)
+            self.assertIn(path, str(caught.exception))
+
+    def test_load_mcp_config_creation_is_atomic_when_replace_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mcp.json")
+            with mock.patch("os.replace", side_effect=OSError("crash")):
+                with self.assertRaises(OSError):
+                    cli.load_mcp_config(path)
+            self.assertFalse(os.path.exists(path))
+            leftovers = [name for name in os.listdir(directory)
+                         if name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+    def test_build_gitignore_write_is_atomic_when_replace_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = os.path.realpath(directory)
+            args = cli.build_parser().parse_args(["--workspace", root])
+            with mock.patch("os.replace", side_effect=OSError("crash")):
+                with self.assertRaises(OSError):
+                    cli.build(args, model=ScriptedModel([assistant("hi")]),
+                              trust_prompt=lambda _question: True,
+                              out=Collector())
+            state = os.path.join(root, ".macroharness")
+            self.assertFalse(os.path.exists(os.path.join(state, ".gitignore")))
+            leftovers = ([name for name in os.listdir(state)
+                          if name.endswith(".tmp")]
+                         if os.path.isdir(state) else [])
+            self.assertEqual(leftovers, [])
+
+
+class Issue54Tests(unittest.TestCase):
+    """Issue #54: stopped one-shot turns must exit 1, not 0.
+
+    Budget, max-steps and Ctrl-C turns used to return 0 from main(),
+    indistinguishable from success for scripts and CI. Successful
+    one-shot turns and REPL exit remain 0.
+    """
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = os.path.realpath(self.directory.name)
+
+    def test_one_shot_max_steps_exits_1_and_prints_stopped(self):
+        replies = [
+            assistant(tool_calls=[call("read_file", {"path": "x.txt"})]),
+            assistant(tool_calls=[call("read_file", {"path": "x.txt"})]),
+            assistant("never reached"),
+        ]
+        harness, _model, out = build_harness(self.root, replies, max_steps=2)
+        with mock.patch.object(cli, "build", return_value=harness):
+            self.assertEqual(cli.main(["hi"]), 1)
+        self.assertIn("[stopped: reached 2 tool rounds]", out.text)
+        self.assertTrue(harness.last_stopped)
+
+    def test_one_shot_budget_exhausted_exits_1_and_prints_stopped(self):
+        replies = [
+            assistant(tool_calls=[call("read_file", {"path": "x.txt"})]),
+            assistant("never reached"),
+        ]
+        harness, _model, out = build_harness(self.root, replies, budget=1)
+        with mock.patch.object(cli, "build", return_value=harness):
+            self.assertEqual(cli.main(["hi"]), 1)
+        self.assertIn("[stopped: token budget reached", out.text)
+        self.assertTrue(harness.last_stopped)
+
+    def test_one_shot_no_reply_exits_1_and_prints_stopped(self):
+        # loop.py's "[stopped: no reply]" fallback is defensive (every
+        # normal break sets a reply), so simulate the loop at the main()
+        # boundary: print the stopped message, then return it.
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+
+        def fake_turn(_prompt):
+            out("[stopped: no reply]")
+            return "[stopped: no reply]"
+
+        with mock.patch.object(harness, "run_user_turn", side_effect=fake_turn), \
+                mock.patch.object(cli, "build", return_value=harness):
+            self.assertEqual(cli.main(["hi"]), 1)
+        self.assertIn("[stopped: no reply]", out.text)
+
+    def test_one_shot_keyboard_interrupt_exits_1_and_prints_message(self):
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+        with mock.patch.object(harness, "run_user_turn",
+                               side_effect=KeyboardInterrupt), \
+                mock.patch.object(harness, "close") as close, \
+                mock.patch.object(cli, "build", return_value=harness):
+            self.assertEqual(cli.main(["hi"]), 1)
+        self.assertIn("[turn interrupted; the session is kept]", out.text)
+        close.assert_called_once_with()
+
+    def test_one_shot_success_exits_0(self):
+        harness, _model, out = build_harness(self.root, [assistant("done")])
+        with mock.patch.object(cli, "build", return_value=harness):
+            self.assertEqual(cli.main(["hi"]), 0)
+        self.assertIn("done", out.text)
+        self.assertFalse(harness.last_stopped)
+
+    def test_repl_stopped_turn_still_exits_0(self):
+        replies = [
+            assistant(tool_calls=[call("read_file", {"path": "x.txt"})]),
+            assistant(tool_calls=[call("read_file", {"path": "x.txt"})]),
+        ]
+        harness, _model, out = build_harness(self.root, replies, max_steps=2)
+        with mock.patch("builtins.input", side_effect=["hi", "/exit"]):
+            cli.repl(harness, out=out)
+        self.assertIn("[stopped: reached 2 tool rounds]", out.text)
+        # REPL exit via main() remains 0 even after a stopped turn.
+        harness2, _model2, _out2 = build_harness(
+            self.root, [assistant("hi")])
+        with mock.patch.object(cli, "build", return_value=harness2), \
+                mock.patch("builtins.input", side_effect=["/exit"]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main([]), 0)
+
+
+
+class Issue50CliTests(unittest.TestCase):
+    """Issue #50: main reports a bad --base-url without a traceback."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = os.path.realpath(self.directory.name)
+
+    def _pretrust(self):
+        # Trust the default policy first (via an injected model) so
+        # main() reaches Model construction instead of failing trust.
+        harness = cli.build(
+            cli.build_parser().parse_args(["--workspace", self.root]),
+            model=ScriptedModel([assistant("hi")]),
+            trust_prompt=lambda _question: True, out=Collector())
+        harness.close()
+
+    def test_main_empty_base_url_exits_cleanly_without_traceback(self):
+        self._pretrust()
+        os.environ["MACRO_TEST_KEY"] = "test-key"
+        self.addCleanup(os.environ.pop, "MACRO_TEST_KEY", None)
+        with self.assertRaises(SystemExit) as caught:
+            cli.main(["--workspace", self.root, "--base-url", "",
+                      "--api-key-env", "MACRO_TEST_KEY",
+                      "--non-interactive", "hi"])
+        self.assertNotIn(caught.exception.code, (0, None))
+        self.assertIn("base_url", str(caught.exception.code))
+        self.assertNotIn("Traceback", str(caught.exception.code))
+
+    def test_main_query_base_url_exits_cleanly_without_traceback(self):
+        self._pretrust()
+        os.environ["MACRO_TEST_KEY"] = "test-key"
+        self.addCleanup(os.environ.pop, "MACRO_TEST_KEY", None)
+        with self.assertRaises(SystemExit) as caught:
+            cli.main(["--workspace", self.root,
+                      "--base-url", "https://example.invalid/v1?x=1",
+                      "--api-key-env", "MACRO_TEST_KEY",
+                      "--non-interactive", "hi"])
+        self.assertNotIn(caught.exception.code, (0, None))
+        self.assertIn("base_url", str(caught.exception.code))
+        self.assertNotIn("Traceback", str(caught.exception.code))
+
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -685,6 +686,87 @@ class EndToEndTests(unittest.TestCase):
                        if event.get("t") == "tool" and event.get("decision") == ASK]
             self.assertEqual(len(denials), 1)
             self.assertIn("non-interactive", denials[0]["note"])
+
+
+class Issue46Tests(unittest.TestCase):
+    """Issue #46: atomic state writes and corrupt/non-UTF-8 state files."""
+
+    def test_concurrent_write_policy_all_succeed_and_leave_parseable_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            errors = []
+            barrier = threading.Barrier(8)
+
+            def writer(index):
+                try:
+                    barrier.wait(timeout=10)
+                    for number in range(25):
+                        permissions.write_policy(path, {"version": 1, "rules": [
+                            {"tool": "read_file",
+                             "arg": "f%d-%d*" % (index, number), "verb": ALLOW}]})
+                except Exception as error:
+                    errors.append(error)
+
+            threads = [threading.Thread(target=writer, args=(index,))
+                       for index in range(8)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+            self.assertEqual(errors, [])
+            policy = permissions.load_policy(path)
+            self.assertEqual(policy["version"], 1)
+            self.assertEqual(len(policy["rules"]), 1)
+            leftovers = [name for name in os.listdir(directory)
+                         if name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+    def test_mark_trusted_is_atomic_when_replace_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": []})
+            trusted = os.path.join(directory, "trusted.json")
+            with open(trusted, "w", encoding="utf-8") as handle:
+                json.dump({"policy_sha256": "old"}, handle)
+            with mock.patch("os.replace", side_effect=OSError("crash")):
+                with self.assertRaises(OSError):
+                    permissions.mark_trusted(directory, path, digest="new")
+            with open(trusted, encoding="utf-8") as handle:
+                self.assertEqual(json.load(handle), {"policy_sha256": "old"})
+            leftovers = [name for name in os.listdir(directory)
+                         if name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
+
+    def test_trust_policy_non_utf8_trusted_falls_through_to_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": []})
+            with open(os.path.join(directory, "trusted.json"), "wb") as handle:
+                handle.write(b"\xff\xfe\x00bad")
+            asks = []
+
+            def prompt(_question):
+                asks.append(1)
+                return True
+
+            policy = permissions.trust_policy(directory, path, prompt_fn=prompt,
+                                              out=lambda _: None)
+            self.assertEqual(policy["rules"], [])
+            self.assertEqual(len(asks), 1)
+            permissions.trust_policy(directory, path, prompt_fn=prompt,
+                                     out=lambda _: None)
+            self.assertEqual(len(asks), 1)
+
+    def test_trust_policy_non_utf8_trusted_refused_when_non_interactive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": []})
+            with open(os.path.join(directory, "trusted.json"), "wb") as handle:
+                handle.write(b"\xff\xfe\x00bad")
+            with self.assertRaises(PolicyError) as caught:
+                permissions.trust_policy(directory, path, interactive=False,
+                                         out=lambda _: None)
+            self.assertIn("not trusted", str(caught.exception))
 
 
 if __name__ == "__main__":

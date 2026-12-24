@@ -1,10 +1,15 @@
 """Retries and streaming: the two layers that sit inside the model client."""
 
 import io
+import json
+import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest import mock
+import urllib.request
 
 from macroharness import model as model_mod
 from macroharness.model import Model, ModelError, with_retries
@@ -522,6 +527,128 @@ class BlockingTests(unittest.TestCase):
         self.assertEqual(completion.message["tool_calls"], [{"id": "c1"}])
 
 
+class FinishReasonTests(unittest.TestCase):
+    """Issue #53: finish_reason handling and output-only fields."""
+
+    def _blocking_client(self, payload):
+        import json as json_module
+        client = Model("http://example.invalid", "m", "k", stream=False, max_retries=0)
+        client._open = lambda *_args: FakeBlockingResponse(
+            json_module.dumps(payload).encode())
+        return client
+
+    def _stream_client(self, lines):
+        client = Model("http://example.invalid", "m", "k", stream=True, max_retries=0)
+        client._open = lambda *_args: FakeResponse(lines)
+        return client
+
+    def test_blocking_length_with_tool_calls_raises_truncation(self):
+        client = self._blocking_client({"choices": [{
+            "finish_reason": "length",
+            "message": {"role": "assistant", "content": "",
+                        "tool_calls": [{"id": "c1", "type": "function",
+                                        "function": {"name": "run_bash",
+                                                     "arguments": "{\"command\": \"ls"}}]}}]})
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertIn("truncat", str(caught.exception).lower())
+        self.assertFalse(caught.exception.retryable)
+
+    def test_streaming_length_with_tool_calls_raises_truncation(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",'
+            '"type":"function","function":{"name":"run_bash",'
+            '"arguments":"{partial"}}]},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+            "data: [DONE]",
+        ])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertIn("truncat", str(caught.exception).lower())
+        self.assertFalse(caught.exception.retryable)
+
+    def test_assemble_length_with_tool_calls_raises_truncation(self):
+        chunks = [{"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "type": "function",
+             "function": {"name": "run_bash", "arguments": "{\"command\": \"ls"}}]},
+            "finish_reason": "length"}]}]
+        with self.assertRaises(ModelError) as caught:
+            model_mod.assemble_message(chunks)
+        self.assertIn("truncat", str(caught.exception).lower())
+        self.assertFalse(caught.exception.retryable)
+
+    def test_blocking_plain_text_length_returned_as_is(self):
+        client = self._blocking_client({"choices": [{
+            "finish_reason": "length",
+            "message": {"role": "assistant", "content": "partial answer"}}]})
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "partial answer")
+        self.assertNotIn("tool_calls", completion.message)
+
+    def test_streaming_plain_text_length_returned_as_is(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "partial")
+
+    def test_blocking_content_filter_refusal_surfaces_as_reply(self):
+        client = self._blocking_client({"choices": [{
+            "finish_reason": "content_filter",
+            "message": {"role": "assistant", "content": "",
+                        "refusal": "blocked by policy"}}]})
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "blocked by policy")
+        self.assertNotIn("refusal", completion.message)
+
+    def test_streaming_content_filter_refusal_surfaces_as_reply(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"refusal":"blocked by policy"},'
+            '"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "blocked by policy")
+        self.assertNotIn("refusal", completion.message)
+
+    def test_blocking_normal_stop_strips_output_only_fields(self):
+        client = self._blocking_client({"choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "hi",
+                        "refusal": "unused", "reasoning_content": "secret"}}]})
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertNotIn("refusal", completion.message)
+        self.assertNotIn("reasoning_content", completion.message)
+
+    def test_streaming_normal_tool_calls_unchanged_and_stripped(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"content":"hi","reasoning_content":"secret",'
+            '"tool_calls":[{"index":0,"id":"c1","type":"function",'
+            '"function":{"name":"read_file","arguments":"{}"}}]},'
+            '"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual(completion.message["tool_calls"][0]["function"]["name"], "read_file")
+        self.assertNotIn("refusal", completion.message)
+        self.assertNotIn("reasoning_content", completion.message)
+
+    def test_completion_strips_output_only_and_surfaces_refusal(self):
+        completion = model_mod.Completion(
+            {"role": "assistant", "content": "", "refusal": "nope",
+             "reasoning_content": "secret"}, {})
+        self.assertEqual(completion.message["content"], "nope")
+        self.assertNotIn("refusal", completion.message)
+        self.assertNotIn("reasoning_content", completion.message)
+
+
+
 class BodyTests(unittest.TestCase):
     def test_tools_and_stream_options_are_only_sent_when_relevant(self):
         import json as json_module
@@ -535,6 +662,297 @@ class BodyTests(unittest.TestCase):
             client._body([{"role": "user", "content": "x"}], [{"type": "function"}], True))
         self.assertIn("tools", streaming)
         self.assertEqual(streaming["stream_options"], {"include_usage": True})
+
+
+def _best_time(fn, reps):
+    """Minimum wall time over `reps` runs (min is robust to hiccups)."""
+    best = None
+    for _ in range(reps):
+        start = time.perf_counter()
+        fn()
+        elapsed = time.perf_counter() - start
+        if best is None or elapsed < best:
+            best = elapsed
+    return best
+
+
+class LinearScalingTests(unittest.TestCase):
+    """Issue #56: streaming assembly must be linear, not O(n^2).
+
+    `message["content"] += text` (and the tool-call equivalent) copies
+    the accumulated string on every chunk. 8000 chunks must therefore
+    take <10x the time of 1000 chunks (it took ~50x before the fix),
+    and the assembled result must stay byte-identical.
+    """
+
+    def test_assemble_content_scaling_is_linear(self):
+        chunk_text = "x" * 100
+
+        def make_chunks(n):
+            return [{"choices": [{"delta": {"content": chunk_text}}]}
+                    for _ in range(n)]
+
+        small, large = make_chunks(1000), make_chunks(8000)
+        # Correctness first: same final message, same on_text order.
+        seen = []
+        message, _usage = model_mod.assemble_message(large, on_text=seen.append)
+        self.assertEqual(message["content"], chunk_text * 8000)
+        self.assertEqual(seen, [chunk_text] * 8000)
+
+        model_mod.assemble_message(small)  # warm up
+        t_small = _best_time(lambda: model_mod.assemble_message(small), 5)
+        t_large = _best_time(lambda: model_mod.assemble_message(large), 3)
+        self.assertLess(
+            t_large / t_small, 10.0,
+            "content assembly is super-linear: 1000 chunks %.4fs, "
+            "8000 chunks %.4fs" % (t_small, t_large))
+
+    def test_assemble_tool_arguments_scaling_is_linear(self):
+        chunk_text = "y" * 100
+
+        def make_chunks(n):
+            chunks = [{"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "type": "function",
+                 "function": {"name": "run_bash", "arguments": ""}}]}}]}]
+            chunks += [{"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": chunk_text}}]}}]}
+                for _ in range(n)]
+            return chunks
+
+        small, large = make_chunks(1000), make_chunks(8000)
+        message, _usage = model_mod.assemble_message(large)
+        self.assertEqual(message["tool_calls"][0]["function"]["arguments"],
+                         chunk_text * 8000)
+        self.assertEqual(message["tool_calls"][0]["function"]["name"], "run_bash")
+
+        model_mod.assemble_message(small)  # warm up
+        t_small = _best_time(lambda: model_mod.assemble_message(small), 5)
+        t_large = _best_time(lambda: model_mod.assemble_message(large), 3)
+        self.assertLess(
+            t_large / t_small, 10.0,
+            "tool-call assembly is super-linear: 1000 chunks %.4fs, "
+            "8000 chunks %.4fs" % (t_small, t_large))
+
+    def test_stream_content_scaling_is_linear(self):
+        chunk_text = "z" * 100
+
+        def make_lines(n):
+            lines = ['data: {"choices":[{"delta":{"content":"%s"}}]}' % chunk_text
+                     for _ in range(n)]
+            lines.append("data: [DONE]")
+            return lines
+
+        def run(lines):
+            client = Model("http://example.invalid", "m", "k", stream=True)
+            client._open = lambda *_args: FakeResponse(lines)
+            return client.complete([], [])
+
+        small, large = make_lines(1000), make_lines(8000)
+        completion = run(large)
+        self.assertEqual(completion.message["content"], chunk_text * 8000)
+
+        run(small)  # warm up
+        t_small = _best_time(lambda: run(small), 5)
+        t_large = _best_time(lambda: run(large), 3)
+        self.assertLess(
+            t_large / t_small, 10.0,
+            "streamed content assembly is super-linear: 1000 chunks "
+            "%.4fs, 8000 chunks %.4fs" % (t_small, t_large))
+
+
+class Issue50Tests(unittest.TestCase):
+    """Issue #50: base_url normalisation and fail-fast validation."""
+
+    def _full_url(self, base_url):
+        client = Model(base_url, "m", "k", stream=False)
+        return client._request([], [], False).full_url
+
+    def test_pasted_chat_completions_suffix_yields_exactly_one(self):
+        for base_url in (
+                "https://api.openai.com/v1/chat/completions",
+                "https://api.openai.com/v1/chat/completions/",
+                "https://api.openai.com/v1/chat/completions/chat/completions"):
+            with self.subTest(base_url=base_url):
+                self.assertEqual(
+                    self._full_url(base_url),
+                    "https://api.openai.com/v1/chat/completions")
+
+    def test_trailing_slash_v1_yields_exactly_one(self):
+        self.assertEqual(self._full_url("https://api.openai.com/v1/"),
+                         "https://api.openai.com/v1/chat/completions")
+        self.assertEqual(self._full_url("https://api.openai.com/v1"),
+                         "https://api.openai.com/v1/chat/completions")
+
+    def test_empty_base_url_fails_fast_with_model_error(self):
+        for base_url in ("", "   ", None):
+            with self.subTest(base_url=base_url):
+                with self.assertRaises(ModelError):
+                    Model(base_url, "m", "k")
+
+    def test_query_string_base_url_rejected_with_model_error(self):
+        for base_url in ("https://api.openai.com/v1?api_key=secret",
+                         "https://api.openai.com/v1/chat/completions?x=1",
+                         "https://api.openai.com/v1#fragment"):
+            with self.subTest(base_url=base_url):
+                with self.assertRaises(ModelError):
+                    Model(base_url, "m", "k")
+
+    def test_default_deepseek_url_unchanged(self):
+        from macroharness.__main__ import DEFAULT_BASE_URL
+        self.assertEqual(DEFAULT_BASE_URL, "https://api.deepseek.com")
+        client = Model(DEFAULT_BASE_URL, "m", "k", stream=False)
+        self.assertEqual(client.base_url, "https://api.deepseek.com")
+        self.assertEqual(client._request([], [], False).full_url,
+                         "https://api.deepseek.com/chat/completions")
+
+
+
+class RedirectTests(unittest.TestCase):
+    """Issue #55: redirect handling in Model._open (local servers)."""
+
+    def _start_server(self, handler):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return server
+
+    def _handler(self, seen, routes):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                seen.append({
+                    "path": self.path,
+                    "method": self.command,
+                    "authorization": self.headers.get("Authorization"),
+                    "content_type": self.headers.get("Content-Type"),
+                    "body": body,
+                })
+                action = routes.get(self.path)
+                if action is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                kind, value = action
+                if kind == "redirect":
+                    code, location = value
+                    self.send_response(code)
+                    self.send_header("Location", location)
+                    self.end_headers()
+                    return
+                payload = json.dumps(value).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        return Handler
+
+    def _ok_payload(self):
+        return {"choices": [{"message": {"role": "assistant",
+                                          "content": "hi"},
+                              "finish_reason": "stop"}],
+                "usage": {}}
+
+    def _client(self, base_url):
+        return Model(base_url, "m", "SECRET", stream=False, max_retries=0)
+
+    def _complete(self, client):
+        return client.complete([{"role": "user", "content": "x"}], [])
+
+    def test_307_same_host_replays_post_body_and_headers(self):
+        seen = []
+        server = self._start_server(self._handler(seen, {
+            "/chat/completions": ("redirect", (307, "/target")),
+            "/target": ("ok", self._ok_payload()),
+        }))
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        completion = self._complete(self._client(base))
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual([r["path"] for r in seen],
+                         ["/chat/completions", "/target"])
+        self.assertEqual(seen[1]["method"], "POST")
+        self.assertEqual(seen[1]["body"], seen[0]["body"])
+        self.assertIn(b'"content": "x"', seen[1]["body"])
+        self.assertEqual(seen[1]["authorization"], "Bearer SECRET")
+        self.assertEqual(seen[1]["content_type"], "application/json")
+
+    def test_308_same_host_replays_post_body_and_headers(self):
+        seen = []
+        server = self._start_server(self._handler(seen, {
+            "/chat/completions": ("redirect", (308, "/target")),
+            "/target": ("ok", self._ok_payload()),
+        }))
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        completion = self._complete(self._client(base))
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual(seen[1]["method"], "POST")
+        self.assertEqual(seen[1]["body"], seen[0]["body"])
+        self.assertEqual(seen[1]["authorization"], "Bearer SECRET")
+
+    def test_307_cross_host_strips_authorization(self):
+        target_seen = []
+        target = self._start_server(self._handler(target_seen, {
+            "/target": ("ok", self._ok_payload()),
+        }))
+        target_url = "http://127.0.0.1:%d/target" % target.server_address[1]
+        seen = []
+        server = self._start_server(self._handler(seen, {
+            "/chat/completions": ("redirect", (307, target_url)),
+        }))
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        completion = self._complete(self._client(base))
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual(len(target_seen), 1)
+        self.assertIsNone(target_seen[0]["authorization"])
+        self.assertEqual(target_seen[0]["method"], "POST")
+        self.assertEqual(target_seen[0]["body"], seen[0]["body"])
+
+    def test_301_302_303_post_redirects_raise_model_error(self):
+        for code in (301, 302, 303):
+            with self.subTest(code=code):
+                seen = []
+                server = self._start_server(self._handler(seen, {
+                    "/chat/completions": ("redirect", (code, "/target")),
+                    "/target": ("ok", self._ok_payload()),
+                }))
+                base = "http://127.0.0.1:%d" % server.server_address[1]
+                with self.assertRaises(ModelError) as caught:
+                    self._complete(self._client(base))
+                self.assertIn(str(code), str(caught.exception))
+                # No silent bodyless GET reached the target.
+                self.assertEqual([r["path"] for r in seen],
+                                 ["/chat/completions"])
+
+    def test_https_to_http_downgrade_refused_with_model_error(self):
+        handler = model_mod._RedirectHandler()
+        req = urllib.request.Request(
+            "https://api.example.com/chat/completions",
+            data=b"{}", headers={"Authorization": "Bearer SECRET"})
+        with self.assertRaises(ModelError):
+            handler.redirect_request(
+                req, io.BytesIO(b""), 307, "Temporary Redirect", {},
+                "http://api.example.com/chat/completions")
+
+    def test_direct_non_redirect_request_unchanged(self):
+        seen = []
+        server = self._start_server(self._handler(seen, {
+            "/chat/completions": ("ok", self._ok_payload()),
+        }))
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        completion = self._complete(self._client(base))
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["method"], "POST")
+        self.assertEqual(seen[0]["authorization"], "Bearer SECRET")
+        self.assertIn(b'"content": "x"', seen[0]["body"])
+
 
 
 if __name__ == "__main__":

@@ -6,8 +6,10 @@ and subagents both need to add to the same list and flow through the same
 permission pipeline.
 """
 
+import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -46,11 +48,56 @@ def decode_args(raw):
     return arguments, None
 
 
+_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_INVALID_TOOL_NAME_CHARS_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def sanitize_tool_name(name):
+    """Valid OpenAI name (Issue #52): invalid chars -> ``_``; >64 chars
+    keep a prefix plus a short hash of the original (deterministic)."""
+    if not isinstance(name, str):
+        name = str(name)
+    if _TOOL_NAME_RE.match(name):
+        return name
+    sanitized = _INVALID_TOOL_NAME_CHARS_RE.sub("_", name) or "tool"
+    if len(sanitized) > 64:
+        suffix = "_" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+        sanitized = sanitized[:64 - len(suffix)] + suffix
+    return sanitized
+
+
+sanitise_tool_name = sanitize_tool_name
+
+
+def normalize_parameters(parameters):
+    """Plain object schema (Issue #52): type="object", properties a
+    dict, $schema dropped, required a list of strings if present."""
+    if not isinstance(parameters, dict):
+        return {"type": "object", "properties": {}}
+    result = dict(parameters)
+    result.pop("$schema", None)
+    result["type"] = "object"
+    if not isinstance(result.get("properties"), dict):
+        result["properties"] = {}
+    if "required" in result:
+        required = result["required"]
+        result["required"] = ([r for r in required if isinstance(r, str)]
+                              if isinstance(required, list) else [])
+    return result
+
+
+normalise_parameters = normalize_parameters
+
+
 class Tool:
     def __init__(self, name, description, parameters, func, read_only=False):
-        self.name = name
+        # Issue #52: sanitise here so the registry key (and therefore
+        # the name the model calls) is always a valid OpenAI function
+        # name, and normalise parameters so .parameters/.schema() are
+        # always a plain object schema. Valid built-ins are unchanged.
+        self.name = sanitize_tool_name(name)
         self.description = description
-        self.parameters = parameters
+        self.parameters = normalize_parameters(parameters)
         self.func = func
         self.read_only = read_only
 
@@ -58,9 +105,9 @@ class Tool:
         return {
             "type": "function",
             "function": {
-                "name": self.name,
+                "name": sanitize_tool_name(self.name),
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": normalize_parameters(self.parameters),
             },
         }
 
@@ -306,78 +353,75 @@ def _drain_stream(stream, buffer):
         pass
 
 
-def _run_bash(containment, command):
-    kwargs = {}
+def _cleanup_bash_process(process, threads):
+    """Kill group, reap, close pipes, join drains (issue #41)."""
     if os.name != "nt":
-        kwargs["start_new_session"] = True
-    process = subprocess.Popen(
-        command, shell=True, cwd=containment.root, env=containment.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs
-    )
-    # Issue #24: drain both pipes incrementally into capped buffers
-    # instead of communicate(), which buffered all output in memory.
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                os.killpg(process.pid, signal.SIGKILL)  # leader already gone
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+    else:
+        try: process.kill()
+        except (ProcessLookupError, PermissionError, OSError): pass
+    interrupted = None
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired: pass
+    except BaseException as error:  # second interrupt: defer, don't abort
+        interrupted = error
+    for stream in (process.stdout, process.stderr):
+        try: stream.close()
+        except (OSError, ValueError): pass
+    for thread in threads:
+        try:
+            thread.join(timeout=5)
+        except RuntimeError: pass  # never started
+        except BaseException as error:
+            if interrupted is None: interrupted = error
+    if interrupted is not None: raise interrupted
+
+
+def _run_bash(containment, command):
+    kwargs = {"start_new_session": True} if os.name != "nt" else {}
+    process = subprocess.Popen(command, shell=True, cwd=containment.root,
+        env=containment.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
+    # Issue #24: drain pipes into capped buffers, not communicate().
     stdout_buffer = _CappedBuffer()
     stderr_buffer = _CappedBuffer()
-    threads = [
-        threading.Thread(target=_drain_stream,
-                         args=(process.stdout, stdout_buffer), daemon=True),
-        threading.Thread(target=_drain_stream,
-                         args=(process.stderr, stderr_buffer), daemon=True),
-    ]
-    for thread in threads:
-        thread.start()
-    # The whole operation -- leader exit *and* pipe EOF -- is bounded by
-    # the timeout, as communicate(timeout=...) bounded it. A background
-    # child that inherits stdout/stderr can outlive the leader and hold
-    # the pipes open; joining the drain threads without a deadline would
-    # block until it exits, so join only with the time remaining.
-    deadline = time.monotonic() + containment.timeout
-    timed_out = False
+    threads = [threading.Thread(target=_drain_stream, args=(stream, buf),
+                 daemon=True) for stream, buf in
+               ((process.stdout, stdout_buffer), (process.stderr, stderr_buffer))]
     try:
-        process.wait(timeout=max(deadline - time.monotonic(), 0))
-    except subprocess.TimeoutExpired:
-        timed_out = True
-    if not timed_out:
-        for thread in threads:
-            thread.join(timeout=max(deadline - time.monotonic(), 0))
-            if thread.is_alive():
-                timed_out = True
-                break
-    if timed_out:
-        if os.name != "nt":
-            # start_new_session makes the leader a session/group leader,
-            # so its pid is the pgid. getpgid() fails once the leader has
-            # exited (e.g. a background child holding the pipes), which
-            # would silently skip the kill -- fall back to the pid.
-            try:
-                pgid = os.getpgid(process.pid)
-            except (ProcessLookupError, PermissionError):
-                pgid = process.pid
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        else:
-            process.kill()
+        for thread in threads: thread.start()
+        # Bounded by timeout: bg child inheriting pipes can outlive leader.
+        deadline = time.monotonic() + containment.timeout
+        timed_out = False
         try:
-            process.wait(timeout=5)
+            process.wait(timeout=max(deadline - time.monotonic(), 0))
         except subprocess.TimeoutExpired:
-            pass
-        for stream in (process.stdout, process.stderr):
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
-        for thread in threads:
-            thread.join(timeout=5)
-        return "error: command timed out after %ds" % containment.timeout
-    for stream in (process.stdout, process.stderr):
+            timed_out = True
+        if not timed_out:
+            for thread in threads:
+                thread.join(timeout=max(deadline - time.monotonic(), 0))
+                if thread.is_alive():
+                    timed_out = True
+                    break
+        if timed_out:
+            _cleanup_bash_process(process, threads)
+            return "error: command timed out after %ds" % containment.timeout
+    except BaseException:
+        # Issue #41: interrupt must not leak leader/children/pipes/threads.
         try:
-            stream.close()
-        except (OSError, ValueError):
-            pass
-    return "exit %d\nstdout:\n%s\nstderr:\n%s" % (
-        process.returncode, stdout_buffer.text(), stderr_buffer.text())
+            _cleanup_bash_process(process, threads)
+        except BaseException: pass
+        raise
+    for stream in (process.stdout, process.stderr):
+        try: stream.close()
+        except (OSError, ValueError): pass
+    return "exit %d\nstdout:\n%s\nstderr:\n%s" % (process.returncode, stdout_buffer.text(), stderr_buffer.text())
 
 
 def default_registry(containment):

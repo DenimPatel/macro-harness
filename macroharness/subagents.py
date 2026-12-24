@@ -29,7 +29,14 @@ TASK_DESCRIPTION = (
 def task_tool(spawn):
     """Build the `task` tool around a spawn(prompt) -> text callable."""
     def task(prompt):
-        return spawn(prompt)
+        # Issue #49: a spawner that raises (e.g. an unwritable sessions
+        # dir, or a failing model in a direct spawn) must surface as an
+        # error result, not propagate out of the tool call.
+        try:
+            return spawn(prompt)
+        except Exception as error:
+            return "error: subagent failed: %s: %s" % (
+                type(error).__name__, error)
     return Tool("task", TASK_DESCRIPTION, TASK_SCHEMA, task, read_only=False)
 
 

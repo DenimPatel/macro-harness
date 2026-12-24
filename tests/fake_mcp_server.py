@@ -53,7 +53,7 @@ def respond(message):
                 {"name": "ok2", "description": 123, "annotations": "nope",
                  "inputSchema": "nope"},
                 {"description": "no name"}, 42, None]}
-        elif MODE == "first":
+        elif MODE in ("first", "slowfirst"):
             result = {"tools": [_tool("b__c")]}
         elif MODE == "second":
             result = {"tools": [_tool("c")]}
@@ -61,7 +61,7 @@ def respond(message):
             result = {"tools": TOOLS}
     elif method == "tools/call":
         arguments = (message.get("params") or {}).get("arguments") or {}
-        prefix = {"first": "from-first", "second": "from-second"}.get(MODE, "echo")
+        prefix = {"first": "from-first", "slowfirst": "from-first", "second": "from-second"}.get(MODE, "echo")
         if MODE == "structured":
             # Issue #33: structuredContent-only result (no content).
             result = {"structuredContent": {"answer": 42}}
@@ -121,6 +121,15 @@ def main():
     for line in sys.stdin:
         line = line.strip()
         if not line:
+            continue
+        if mode == "slowfirst":
+            # Issue #57: delay the handshake so a concurrently started
+            # second server finishes first; registration must still
+            # follow config order.
+            import time as _time
+            _time.sleep(0.5)
+        if mode == "hang":
+            # Issue #40: stay alive but never reply, so initialize times out.
             continue
         message = json.loads(line)
         if message.get("id") is None:

@@ -65,6 +65,55 @@ def _content_text(content):
     return str(content)
 
 
+# Issue #58: estimate_tokens runs on every step and used to json.dumps every
+# tool call (re-escaping an 8k-char argument each time). The length of a
+# call's JSON only changes when the call dict or one of its strings changes,
+# so cache it per call object. Only the plain shape is cached (exactly the
+# keys id, type, function; function exactly name, arguments; all four
+# strings), because then the JSON length depends on nothing else. The cache
+# holds strong references to the call and its strings (so no id can be reused
+# while cached) and compares the strings by identity: a replaced string is a
+# miss and is recomputed, never a stale hit. A miss recomputes with the same
+# json.dumps call as before, so the number is identical.
+_JSON_LEN_CACHE = {}
+_JSON_LEN_CACHE_MAX = 4096
+
+
+def _call_strings(call):
+    """(id, type, name, arguments) for a plain call, else None."""
+    if type(call) is not dict or len(call) != 3:
+        return None
+    if "id" not in call or "type" not in call or "function" not in call:
+        return None
+    fn = call["function"]
+    if type(fn) is not dict or len(fn) != 2:
+        return None
+    if "name" not in fn or "arguments" not in fn:
+        return None
+    parts = (call["id"], call["type"], fn["name"], fn["arguments"])
+    if not all(type(part) is str for part in parts):
+        return None
+    return parts
+
+
+def _call_json_len(call):
+    parts = _call_strings(call)
+    if parts is None:
+        return len(json.dumps(call, default=str))
+    key = id(call)
+    hit = _JSON_LEN_CACHE.get(key)
+    if hit is not None and hit[0] is call and hit[2] == tuple(
+            map(id, parts)):
+        return hit[3]
+    length = len(json.dumps(call, default=str))
+    if len(_JSON_LEN_CACHE) >= _JSON_LEN_CACHE_MAX:
+        _JSON_LEN_CACHE.clear()
+    # hit[1] keeps the strings alive, so their ids cannot be reused while
+    # this entry is cached.
+    _JSON_LEN_CACHE[key] = (call, parts, tuple(map(id, parts)), length)
+    return length
+
+
 def estimate_tokens(messages):
     """A character-count estimate, used when the provider sends no usage."""
     characters = 0
@@ -77,9 +126,9 @@ def estimate_tokens(messages):
         if calls:
             if isinstance(calls, (list, tuple)):
                 for call in calls:
-                    characters += len(json.dumps(call, default=str))
+                    characters += _call_json_len(call)
             else:
-                characters += len(json.dumps(calls, default=str))
+                characters += _call_json_len(calls)
     return (characters + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
 
 
@@ -163,12 +212,13 @@ def render(messages, per_message=SUMMARY_MAX_CHARS_PER_MESSAGE):
     lines = []
     for message in messages or []:
         if not isinstance(message, dict):
-            lines.append("?: %s" % _content_text(message))
+            text = _content_text(message)
+            if len(text) > per_message:
+                text = text[:per_message] + "... [truncated]"
+            lines.append("?: %s" % text)
             continue
         role = message.get("role", "?")
         body = _content_text(message.get("content"))
-        if len(body) > per_message:
-            body = body[:per_message] + "... [truncated]"
         calls = message.get("tool_calls")
         if calls:
             if not isinstance(calls, (list, tuple)):
@@ -187,6 +237,13 @@ def render(messages, per_message=SUMMARY_MAX_CHARS_PER_MESSAGE):
                 else:
                     rendered.append("tool_call %s(%s)" % (None, call))
             body += "\n" + "\n".join(rendered)
+        # Issue #51: cap the combined body (content plus rendered tool
+        # calls), not just the content. Previously a huge argument (or
+        # many calls) was appended uncapped after the truncated content,
+        # defeating SUMMARY_MAX_CHARS_PER_MESSAGE and letting the
+        # summarizer request exceed the context limit itself.
+        if len(body) > per_message:
+            body = body[:per_message] + "... [truncated]"
         lines.append("%s: %s" % (role, body))
     return "\n\n".join(lines)
 
@@ -207,7 +264,12 @@ def compact(messages, model, accounting, budget=None):
         {"role": "system", "content": SUMMARY_PROMPT},
         {"role": "user", "content": render(folded)},
     ]
-    if budget is not None and accounting.total >= budget:
+    # Issue #48: checking only `total >= budget` lets a call started just
+    # under budget spend arbitrarily far past it -- the summarizer request
+    # is the whole folded transcript. Estimate the request first and skip
+    # when it would not fit; this also covers total >= budget, since the
+    # estimate is positive.
+    if budget is not None and accounting.total + estimate_tokens(request) > budget:
         return messages, None
     try:
         completion = model.complete(request, [])

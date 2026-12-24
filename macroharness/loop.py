@@ -15,6 +15,7 @@ import os
 import time
 
 from . import context
+from .model import clean_assistant_message
 from .permissions import Permissions
 from .session import Session
 from .subagents import subagent_registry
@@ -67,6 +68,10 @@ class Harness:
         self.last_reply = ""
         self.last_steps = 0
         self.last_turn_tokens = 0
+        # Issue #54: True when the last turn ended via a "[stopped: ...]"
+        # path (budget, max-steps, or the no-reply fallback), so callers
+        # such as the one-shot CLI can exit nonzero. Reset every turn.
+        self.last_stopped = False
         # Auto-compact throttle (issue #35): message count at the last
         # failed auto-compact, and whether it already failed this turn.
         # A failed fold is not retried on later steps of the same turn
@@ -88,6 +93,7 @@ class Harness:
     def run_user_turn(self, user_text):
         """micro's outer loop body, plus budget, accounting and compaction."""
         start_tokens = self.accounting.total
+        self.last_stopped = False
         self._auto_compact_failed_this_turn = False
         if (self._auto_compact_failed_at is not None
                 and len(self.messages) != self._auto_compact_failed_at):
@@ -112,7 +118,7 @@ class Harness:
 
             completion = self.model.complete(
                 self.messages, self.registry.schemas(), on_text=self.on_text)
-            message = completion.message
+            message = clean_assistant_message(completion.message, getattr(completion, "finish_reason", None))  # issue #53
             self.accounting.add(completion.usage, self.messages, message)
 
             # Invariant 1: append the assistant message verbatim.
@@ -135,6 +141,10 @@ class Harness:
 
         if reply is None:
             reply = "[stopped: no reply]"
+        # Issue #54: every "[stopped: ...]" ending (budget, max-steps,
+        # no-reply fallback) marks the turn stopped; a normal reply,
+        # even an empty one, does not.
+        self.last_stopped = reply.startswith("[stopped:")
         if not printed:
             self.out(reply)
         self.last_reply = reply
@@ -194,10 +204,44 @@ class Harness:
                           "error": error, "tool": self.registry.get(name),
                           "decision": None, "result": None, "ms": None,
                           "done": False})
-        for plan in plans:
-            if plan["error"] or plan["tool"] is None:
-                continue
-            plan["decision"] = self.permissions.authorize(plan["name"], plan["arguments"])
+
+        def append_results(interrupt=None):
+            # Invariant 2: exactly one result per call, appended in call
+            # order. On interrupt, every not-yet-done plan gets an error
+            # result instead of its real one, so the live list and the
+            # session log are paired before the exception propagates
+            # (issue #43). Replay (issue #5) only repairs calls with no
+            # result event, so these are never double-synthesized.
+            for plan in plans:
+                interrupted = interrupt is not None and not plan["done"]
+                if interrupted:
+                    content = truncate(
+                        "error: interrupted (%s: %s)"
+                        % (type(interrupt).__name__, interrupt))
+                    plan["result"] = content
+                    plan["done"] = True
+                else:
+                    content = truncate(str(plan["result"]))
+                call_id = plan["call_id"]
+                self.messages.append({"role": "tool", "tool_call_id": call_id,
+                                      "content": content})
+                self.session.append({
+                    "t": "tool", "tool_call_id": call_id, "name": plan["name"],
+                    "content": content, "ms": plan["ms"],
+                    "decision": plan["decision"].verb if plan["decision"] else "error",
+                    "note": plan["decision"].note if plan["decision"] else plan["error"],
+                })
+                summary = "interrupted" if interrupted else self._summary(plan)
+                self.out("  %s: %s" % (plan["name"], summary))
+
+        try:
+            for plan in plans:
+                if plan["error"] or plan["tool"] is None:
+                    continue
+                plan["decision"] = self.permissions.authorize(plan["name"], plan["arguments"])
+        except BaseException as error:
+            append_results(error)
+            raise
 
         def runnable(plan):
             return (not plan["error"] and plan["tool"] is not None
@@ -214,13 +258,24 @@ class Harness:
             if len(segment) == 1:
                 invoke(segment[0])
                 return
-            with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(MAX_PARALLEL_TOOLS, len(segment))) as pool:
-                futures = {pool.submit(self._invoke, plan): plan for plan in segment}
+            pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(MAX_PARALLEL_TOOLS, len(segment)))
+            futures = {}
+            try:
+                futures = {pool.submit(self._invoke, plan): plan
+                           for plan in segment}
                 for future in concurrent.futures.as_completed(futures):
                     plan = futures[future]
                     plan["result"] = future.result()
                     plan["done"] = True
+            finally:
+                # Issue #43: never block on shutdown (the `with` form's
+                # shutdown(wait=True) waits for the slowest worker). Cancel
+                # what has not started, abandon what is running; both exist
+                # in Python 3.8, unlike cancel_futures (3.9+).
+                for future in futures:
+                    future.cancel()
+                pool.shutdown(wait=False)
 
         # Execute in call order, in segments separated by mutating calls:
         # consecutive runnable read-only calls run in parallel, but a
@@ -230,34 +285,29 @@ class Harness:
         # no tool, so they are not barriers. Completion is tracked with
         # "done", not "result is None": a tool may legitimately return
         # None, and must still be invoked exactly once.
-        segment = []
-        for plan in plans:
-            if runnable(plan) and plan["tool"].read_only:
-                segment.append(plan)
-            elif runnable(plan):  # mutating barrier
-                flush(segment)
-                segment = []
-                invoke(plan)
-            else:
-                invoke(plan)
-        flush(segment)
-        for plan in plans:
-            if not plan["done"]:
-                invoke(plan)
 
-        # Invariant 2: exactly one result per call, appended in call order.
-        for plan in plans:
-            content = truncate(str(plan["result"]))
-            call_id = plan["call_id"]
-            self.messages.append({"role": "tool", "tool_call_id": call_id,
-                                  "content": content})
-            self.session.append({
-                "t": "tool", "tool_call_id": call_id, "name": plan["name"],
-                "content": content, "ms": plan["ms"],
-                "decision": plan["decision"].verb if plan["decision"] else "error",
-                "note": plan["decision"].note if plan["decision"] else plan["error"],
-            })
-            self.out("  %s: %s" % (plan["name"], self._summary(plan)))
+        segment = []
+        try:
+            for plan in plans:
+                if runnable(plan) and plan["tool"].read_only:
+                    segment.append(plan)
+                elif runnable(plan):  # mutating barrier
+                    flush(segment)
+                    segment = []
+                    invoke(plan)
+                else:
+                    invoke(plan)
+            flush(segment)
+            for plan in plans:
+                if not plan["done"]:
+                    invoke(plan)
+        except BaseException as error:
+            # KeyboardInterrupt/SystemExit from a tool (sequential or via
+            # future.result()) or delivered to this thread while waiting
+            # on the pool: pair every planned call, then propagate.
+            append_results(error)
+            raise
+        append_results()
 
     def _invoke(self, plan):
         if plan["error"]:
@@ -321,45 +371,46 @@ class Harness:
             return "error: prompt must be a non-empty string"
         if self.depth >= 1:
             return "error: subagents cannot spawn subagents"
+        try:
+            sub_session = Session.at(self.sessions_dir, "%s.sub-%d" % (self.session.id, self.sub_count + 1))
+            # Same rules, but nobody is there to answer a prompt, so ask is a deny.
+            sub_permissions = Permissions(
+                self.permissions.policy, self.permissions.path,
+                state_dir=self.permissions.state_dir, interactive=False,
+                out=self.permissions.out)
+            # Bound at depth 1: this spawner always refuses, so a `task` call
+            # from inside the subagent gets the depth error and spawns nothing.
+            def sub_spawn(_prompt):
+                return "error: subagents cannot spawn subagents"
+            # The subagent must not share the parent registry: its `task` tool
+            # closes over this (depth-0) spawner, so a nested `task` call would
+            # spawn a sub-subagent. Give it a copy whose `task` is bound to the
+            # depth-1 spawner, which refuses; all other tools stay shared.
+            sub_registry = subagent_registry(self.registry, sub_spawn)
+            sub = Harness(
+                model=self.model,
+                registry=sub_registry,
+                permissions=sub_permissions,
+                session=sub_session,
+                accounting=self.accounting,  # shared: a subagent cannot outspend the parent
+                root=self.root,
+                system_prompt=SUBAGENT_SYSTEM_PROMPT,
+                max_steps=min(self.max_steps, SUBAGENT_MAX_STEPS),
+                budget=self.budget,
+                interactive=False,  # nobody to ask, so ask resolves to deny
+                sessions_dir=self.sessions_dir,
+                out=lambda _line: None,
+                on_text=None,
+                depth=self.depth + 1,
+            )
+            self.out("[subagent] %s" % prompt.strip().splitlines()[0][:100])
+            reply = sub.run_user_turn(prompt)
+        except Exception as error:  # #49: failure is a result, not a crash; no number consumed
+            return "error: subagent failed: %s: %s" % (type(error).__name__, error)
         self.sub_count += 1
-        sub_session = Session.at(
-            self.sessions_dir, "%s.sub-%d" % (self.session.id, self.sub_count))
-        # Same rules, but nobody is there to answer a prompt, so ask is a deny.
-        sub_permissions = Permissions(
-            self.permissions.policy, self.permissions.path,
-            state_dir=self.permissions.state_dir, interactive=False,
-            out=self.permissions.out)
-        # Bound at depth 1: this spawner always refuses, so a `task` call
-        # from inside the subagent gets the depth error and spawns nothing.
-        def sub_spawn(_prompt):
-            return "error: subagents cannot spawn subagents"
-        # The subagent must not share the parent registry: its `task` tool
-        # closes over this (depth-0) spawner, so a nested `task` call would
-        # spawn a sub-subagent. Give it a copy whose `task` is bound to the
-        # depth-1 spawner, which refuses; all other tools stay shared.
-        sub_registry = subagent_registry(self.registry, sub_spawn)
-        sub = Harness(
-            model=self.model,
-            registry=sub_registry,
-            permissions=sub_permissions,
-            session=sub_session,
-            accounting=self.accounting,  # shared: a subagent cannot outspend the parent
-            root=self.root,
-            system_prompt=SUBAGENT_SYSTEM_PROMPT,
-            max_steps=min(self.max_steps, SUBAGENT_MAX_STEPS),
-            budget=self.budget,
-            interactive=False,  # nobody to ask, so ask resolves to deny
-            sessions_dir=self.sessions_dir,
-            out=lambda _line: None,
-            on_text=None,
-            depth=self.depth + 1,
-        )
-        self.out("[subagent] %s" % prompt.strip().splitlines()[0][:100])
-        reply = sub.run_user_turn(prompt)
         self.out("[subagent] done: %d step(s), %d token(s)"
                  % (sub.last_steps, sub.last_turn_tokens))
-        return "%s\n\n(subagent: %d steps, %d tokens)" % (
-            reply, sub.last_steps, sub.last_turn_tokens)
+        return "%s\n\n(subagent: %d steps, %d tokens)" % (reply, sub.last_steps, sub.last_turn_tokens)
 
     # --- meta ---------------------------------------------------------------
 

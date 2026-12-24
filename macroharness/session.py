@@ -106,11 +106,17 @@ class Session:
                 entry for entry in os.listdir(sessions_dir)
                 if entry.endswith(".jsonl") and ".sub-" not in entry
             ) if os.path.isdir(sessions_dir) else []
-            if not candidates:
-                raise FileNotFoundError("no sessions in %s" % sessions_dir)
-            session = cls(os.path.join(sessions_dir, candidates[-1]))
-            session.sub_count = _count_subagents(sessions_dir, session.id)
-            return session
+            # Issue #45: skip zero-event files (e.g. left by a failed
+            # startup or a crash right after creation) so an empty
+            # newer log does not hide the real previous conversation.
+            # Explicit resume by id below is unaffected.
+            for entry in reversed(candidates):
+                session = cls(os.path.join(sessions_dir, entry))
+                if session.events():
+                    session.sub_count = _count_subagents(
+                        sessions_dir, session.id)
+                    return session
+            raise FileNotFoundError("no sessions in %s" % sessions_dir)
         _validate_session_id(sessions_dir, session_id)
         path = os.path.join(sessions_dir, session_id + ".jsonl")
         if not os.path.exists(path):
@@ -121,16 +127,30 @@ class Session:
 
     def append(self, event):
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        # A crash can leave a partial final line with no newline; writing
+        # straight after it would glue the new event onto the fragment and
+        # lose it on replay, so separate any unterminated tail first.
+        prefix = ""
+        try:
+            if os.path.getsize(self.path) > 0:
+                with open(self.path, "rb") as handle:
+                    handle.seek(-1, os.SEEK_END)
+                    prefix = "" if handle.read(1) == b"\n" else "\n"
+        except OSError:
+            pass
         with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+            handle.write(prefix + json.dumps(event, ensure_ascii=False) + "\n")
 
     def events(self):
         events = []
         if not os.path.exists(self.path):
             return events
-        with open(self.path, "r", encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
+        with open(self.path, "rb") as handle:
+            for raw_line in handle:
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue  # corrupt bytes: skip the line, keep replaying
                 if not line:
                     continue
                 try:
@@ -146,43 +166,63 @@ class Session:
 def messages_from_events(events):
     """Rebuild the model's message list from the log.
 
-    A compact event does not delete anything from the log; it records which live
-    indexes were folded and what replaced them, so replaying the log in order
-    reproduces exactly the list the process held.
+    A compact event records which live indexes were folded and what replaced
+    them, so replaying the log in order reproduces the list the process held.
+    Replay also repairs tool-call pairing (issue #39): the assistant message
+    is logged before its tools run, so a crash in between leaves calls with
+    no result event. A call still awaiting a result when the next message
+    arrives -- or the log ends -- gets one synthesized error result, in call
+    order; a result for a call that already has one (or none) is dropped.
     """
     messages = []
+    pending = []  # tool_call ids awaiting a result event, in call order
+    def call_ids(message):
+        calls = message.get("tool_calls") or []
+        if not isinstance(calls, list):
+            calls = [calls]
+        return [c.get("id") if isinstance(c, dict) and isinstance(c.get("id"), str) else ""
+                for c in calls]
+    def flush_pending():
+        messages.extend({"role": "tool", "tool_call_id": c,
+                         "content": "error: tool call interrupted before "
+                                    "a result was recorded (session replay)"}
+                        for c in pending)
+        pending.clear()
     for event in events:
         if not isinstance(event, dict):
             continue  # a corrupt log line must not stop the replay
         kind = event.get("t")
-        if kind == "system":
-            messages.append({"role": "system", "content": event.get("text", "")})
-        elif kind == "user":
-            messages.append({"role": "user", "content": event.get("text", "")})
+        if kind in ("system", "user"):
+            flush_pending()
+            messages.append({"role": kind, "content": event.get("text", "")})
         elif kind == "assistant":
             message = event.get("message")
             if not isinstance(message, dict):
                 continue
+            flush_pending()
             messages.append(message)
+            pending.extend(call_ids(message))
         elif kind == "tool":
-            messages.append({
-                "role": "tool",
-                "tool_call_id": event.get("tool_call_id", ""),
-                "content": event.get("content", ""),
-            })
+            call_id = event.get("tool_call_id", "")
+            if call_id not in pending:
+                continue  # orphan or duplicate result: drop it, do not crash
+            pending.remove(call_id)
+            messages.append({"role": "tool", "tool_call_id": call_id,
+                             "content": event.get("content", "")})
         elif kind == "compact":
             folded_value = event.get("folded")
-            if (not isinstance(folded_value, list)
-                    or not all(isinstance(index, int)
-                               and not isinstance(index, bool)
-                               for index in folded_value)):
+            if (not isinstance(folded_value, list) or not all(
+                    isinstance(i, int) and not isinstance(i, bool) for i in folded_value)):
                 continue
             folded = set(folded_value)
             if not folded:
                 continue
-            first = min(folded)
-            messages = [message for index, message in enumerate(messages)
-                        if index not in folded]
-            messages.insert(min(first, len(messages)),
+            messages = [m for i, m in enumerate(messages) if i not in folded]
+            messages.insert(min(min(folded), len(messages)),
                             {"role": "system", "content": event.get("summary", "")})
+            # Folded indexes refer to the un-repaired list: apply the fold
+            # before any repair flush; folded-away calls leave pending.
+            surviving = {i for m in messages if isinstance(m, dict) for i in call_ids(m)}
+            pending[:] = [c for c in pending if c in surviving]
+    flush_pending()
     return messages

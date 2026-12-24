@@ -1,5 +1,7 @@
 """Accounting, fold boundaries, and compaction replay."""
 
+import json
+import time
 import unittest
 
 from macroharness import context, session as session_mod
@@ -101,6 +103,84 @@ class EstimateTests(unittest.TestCase):
                         [{"role": "assistant", "content": "hi",
                           "tool_calls": calls}]), int)
 
+    def _old_estimate(self, messages):
+        # The pre-#58 formula: json.dumps every tool call on every call.
+        characters = 0
+        for message in messages or []:
+            if not isinstance(message, dict):
+                characters += len(str(message))
+                continue
+            characters += len(context._content_text(message.get("content")))
+            calls = message.get("tool_calls")
+            if calls:
+                if isinstance(calls, (list, tuple)):
+                    for call in calls:
+                        characters += len(json.dumps(call, default=str))
+                else:
+                    characters += len(json.dumps(calls, default=str))
+        return (characters + context.CHARS_PER_TOKEN - 1) // context.CHARS_PER_TOKEN
+
+    def test_estimate_matches_the_json_dumps_formula(self):
+        # Issue #58: the cached estimate must be the same number as before.
+        cases = [
+            [{"role": "user", "content": "hi"}],
+            [{"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "run_bash",
+                              "arguments": '{"command": "ls"}'}}]}],
+            [{"role": "assistant", "tool_calls": [
+                {"id": "c2", "type": "function",
+                 "function": {"name": "x", "arguments": {"a": 1}}}]}],
+            [{"role": "assistant", "tool_calls": [
+                {"id": "c3", "type": "function",
+                 "function": {"name": "x", "arguments": "\u00e9" * 50}}]}],
+            [{"role": "assistant", "tool_calls": [
+                {"id": "c4", "type": "function",
+                 "function": {"name": "x", "arguments": "a\nb\t\"c\\d"}}]}],
+            [{"role": "assistant", "tool_calls": "notalist"}],
+            [{"role": "assistant", "tool_calls": [
+                {"id": "c5", "type": "function",
+                 "function": {"name": "x", "arguments": "a" * 8000}}]}],
+        ]
+        for messages in cases:
+            with self.subTest(messages=messages):
+                self.assertEqual(context.estimate_tokens(messages),
+                                 self._old_estimate(messages))
+
+    def test_estimate_recounts_after_a_call_is_mutated(self):
+        # Issue #58: the cache must not return a stale count after a change.
+        messages = [{"role": "assistant", "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "x", "arguments": "a" * 10}}]}]
+        context.estimate_tokens(messages)
+        call = messages[0]["tool_calls"][0]
+        call["id"] = "2" * 500
+        self.assertEqual(context.estimate_tokens(messages),
+                         self._old_estimate(messages))
+        call["type"] = "function" * 100
+        self.assertEqual(context.estimate_tokens(messages),
+                         self._old_estimate(messages))
+        call["function"]["name"] = "y" * 100
+        self.assertEqual(context.estimate_tokens(messages),
+                         self._old_estimate(messages))
+        call["function"]["arguments"] = "b" * 20000
+        self.assertEqual(context.estimate_tokens(messages),
+                         self._old_estimate(messages))
+
+    def test_estimate_is_fast_for_many_large_tool_calls(self):
+        # Issue #58: a repeated estimate (the per-step case) must not
+        # re-serialise every tool call.
+        messages = [{"role": "assistant", "content": "x", "tool_calls": [
+            {"id": "c%d" % i, "type": "function",
+             "function": {"name": "run_bash",
+                          "arguments": '{"command": "echo %s"}' % ("y" * 8000)}}]}
+            for i in range(500)]
+        context.estimate_tokens(messages)  # warm the cache
+        started = time.perf_counter()
+        context.estimate_tokens(messages)
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.005)
+
 
 class RenderTests(unittest.TestCase):
     def test_render_joins_list_content(self):
@@ -133,6 +213,65 @@ class RenderTests(unittest.TestCase):
             [{"role": "assistant", "content": ["x" * 2000]}])
         self.assertIn("... [truncated]", rendered)
         self.assertNotIn("x" * 2000, rendered)
+
+    def test_render_caps_huge_string_argument(self):
+        # Issue #51: a huge tool_call argument must not defeat the
+        # per-message cap (previously appended uncapped after the
+        # truncated content).
+        rendered = context.render(
+            [{"role": "assistant", "content": "hi",
+              "tool_calls": [{"function": {"name": "foo",
+                                           "arguments": "x" * 100000}}]}])
+        bound = (len("assistant: ") + context.SUMMARY_MAX_CHARS_PER_MESSAGE
+                 + len("... [truncated]"))
+        self.assertLessEqual(len(rendered), bound)
+        self.assertIn("... [truncated]", rendered)
+        self.assertIn("tool_call foo(", rendered)
+        self.assertNotIn("x" * 2000, rendered)
+
+    def test_render_caps_huge_dict_argument(self):
+        # Issue #51: dict-form arguments are capped too.
+        rendered = context.render(
+            [{"role": "assistant", "content": "hi",
+              "tool_calls": [{"function": {"name": "foo",
+                                           "arguments": {"payload": "y" * 100000}}}]}])
+        bound = (len("assistant: ") + context.SUMMARY_MAX_CHARS_PER_MESSAGE
+                 + len("... [truncated]"))
+        self.assertLessEqual(len(rendered), bound)
+        self.assertIn("... [truncated]", rendered)
+        self.assertNotIn("y" * 2000, rendered)
+
+    def test_render_caps_many_tool_calls(self):
+        # Issue #51: many calls together are capped per message, not
+        # merely per call.
+        calls = [{"function": {"name": "foo", "arguments": "z" * 500}}
+                 for _ in range(100)]
+        rendered = context.render(
+            [{"role": "assistant", "content": "hi", "tool_calls": calls}])
+        bound = (len("assistant: ") + context.SUMMARY_MAX_CHARS_PER_MESSAGE
+                 + len("... [truncated]"))
+        self.assertLessEqual(len(rendered), bound)
+        self.assertIn("... [truncated]", rendered)
+        self.assertNotIn("z" * 2000, rendered)
+
+    def test_render_caps_content_and_arguments_together(self):
+        # Issue #51: content plus tool calls share one per-message cap;
+        # a custom per_message is honoured for the combined output.
+        rendered = context.render(
+            [{"role": "assistant", "content": "a" * 5000,
+              "tool_calls": [{"function": {"name": "foo",
+                                           "arguments": "x" * 100000}}]}])
+        bound = (len("assistant: ") + context.SUMMARY_MAX_CHARS_PER_MESSAGE
+                 + len("... [truncated]"))
+        self.assertLessEqual(len(rendered), bound)
+        rendered = context.render(
+            [{"role": "assistant", "content": "hi",
+              "tool_calls": [{"function": {"name": "foo",
+                                           "arguments": "x" * 100000}}]}],
+            per_message=100)
+        self.assertLessEqual(
+            len(rendered), len("assistant: ") + 100 + len("... [truncated]"))
+        self.assertIn("... [truncated]", rendered)
 
 
 class FoldBoundaryTests(unittest.TestCase):
@@ -223,6 +362,47 @@ class CompactTests(unittest.TestCase):
             conversation(), ScriptedModel([]), accounting, budget=10)
         self.assertIsNone(event)
         self.assertEqual(messages, conversation())
+
+    def test_compaction_skipped_when_estimated_request_would_exceed_budget(self):
+        # Issue #48: total 99/100 passes the old `total >= budget` guard,
+        # but the summarizer request (the whole folded transcript) would
+        # spend far past the budget. Estimate it first and skip without
+        # calling the model at all.
+        messages = padded(conversation())
+        model = ScriptedModel(
+            [assistant("handover notes",
+                       usage={"prompt_tokens": 10000, "completion_tokens": 0})])
+        accounting = context.Accounting()
+        accounting.prompt_tokens = 99
+
+        new_messages, event = context.compact(
+            messages, model, accounting, budget=100)
+
+        self.assertIsNone(event)
+        self.assertEqual(new_messages, messages)
+        self.assertEqual(model.requests, [])
+        self.assertEqual(accounting.calls, 0)
+        self.assertEqual(accounting.total, 99)
+
+    def test_compaction_folds_when_estimated_request_fits_budget(self):
+        # Issue #48: the estimate must not over-block. When
+        # total + estimate == budget (not >), compaction still folds.
+        messages = padded(conversation())
+        folded = messages[1:context.fold_boundary(messages)]
+        request = [
+            {"role": "system", "content": context.SUMMARY_PROMPT},
+            {"role": "user", "content": context.render(folded)},
+        ]
+        budget = context.estimate_tokens(request)
+        model = ScriptedModel([assistant("handover notes")])
+        accounting = context.Accounting()
+
+        new_messages, event = context.compact(
+            messages, model, accounting, budget=budget)
+
+        self.assertIsNotNone(event)
+        self.assertEqual(event["folded"], [1, 2])
+        self.assertEqual(len(model.requests), 1)
 
     def test_replaying_a_compaction_reproduces_the_live_list(self):
         messages = padded(conversation())

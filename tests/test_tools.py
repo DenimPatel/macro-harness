@@ -1,10 +1,15 @@
 """Containment and the built-in tools."""
 
+import gc
 import os
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import warnings
 from unittest import mock
 
 from macroharness import tools
@@ -301,6 +306,108 @@ class ToolTests(unittest.TestCase):
             command='%s -c "import time; time.sleep(10)"' % sys.executable)
         self.assertIn("timed out", result)
 
+    @unittest.skipIf(os.name == "nt", "POSIX process groups / shell job syntax")
+    def test_bash_keyboard_interrupt_kills_process_group(self):
+        # Issue #41: SIGINT during `sleep 30 & wait` must kill the whole
+        # process group (leader + background child), propagate as
+        # KeyboardInterrupt promptly, and leave no drain threads behind.
+        containment = tools.Containment(self.root, timeout=10)
+        registry = tools.default_registry(containment)
+        before_threads = set(threading.enumerate())
+        timer = threading.Timer(0.5, os.kill,
+                                args=(os.getpid(), signal.SIGINT))
+        started = time.monotonic()
+        timer.start()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                registry.get("run_bash").func(
+                    command="sleep 30 & echo $! > bg.pid; wait")
+        finally:
+            timer.cancel()
+            timer.join(timeout=2)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 5.0)
+        with open(os.path.join(self.root, "bg.pid")) as handle:
+            child_pid = int(handle.read().strip())
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.1)
+        if alive:  # do not leak the child into the test environment
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.assertFalse(alive,
+                         "background child %d survived KeyboardInterrupt" % child_pid)
+        extra = [thread for thread in threading.enumerate()
+                 if thread not in before_threads and thread.is_alive()]
+        self.assertEqual(extra, [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups / shell job syntax")
+    def test_bash_keyboard_interrupt_closes_pipes_and_joins_threads(self):
+        # Issue #41 (deterministic variant): a KeyboardInterrupt raised
+        # from process.wait must still close both pipes and join the
+        # drain threads, so no ResourceWarning / leaked threads remain.
+        containment = tools.Containment(self.root, timeout=10)
+        registry = tools.default_registry(containment)
+        real_popen = subprocess.Popen
+        captured = {}
+
+        def capturing_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            captured["process"] = proc
+            real_wait = proc.wait
+            calls = {"count": 0}
+
+            def flaky_wait(timeout=None):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    time.sleep(0.5)  # let the shell write bg.pid
+                    raise KeyboardInterrupt
+                return real_wait(timeout=timeout)
+
+            proc.wait = flaky_wait
+            return proc
+
+        before_threads = set(threading.enumerate())
+        with mock.patch.object(tools.subprocess, "Popen", capturing_popen):
+            with self.assertRaises(KeyboardInterrupt):
+                registry.get("run_bash").func(
+                    command="sleep 30 & echo $! > bg.pid; wait")
+        proc = captured["process"]
+        # Clean up any leaked background child before asserting, so a
+        # red run does not leave a stray `sleep 30` behind.
+        leaked_pid = None
+        pid_path = os.path.join(self.root, "bg.pid")
+        if os.path.exists(pid_path):
+            with open(pid_path) as handle:
+                text = handle.read().strip()
+            if text:
+                leaked_pid = int(text)
+                try:
+                    os.kill(leaked_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(proc.stderr.closed)
+        self.assertIsNotNone(proc.poll())
+        extra = [thread for thread in threading.enumerate()
+                 if thread not in before_threads and thread.is_alive()]
+        self.assertEqual(extra, [])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            del proc
+            captured.clear()
+            gc.collect()
+        resource_warnings = [w for w in caught
+                             if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(resource_warnings, [])
+
 
 class DecodeTests(unittest.TestCase):
     def test_valid_object(self):
@@ -341,6 +448,84 @@ class SchemaTests(unittest.TestCase):
         registry = tools.default_registry(tools.Containment("/tmp"))
         self.assertTrue(registry.get("read_file").read_only)
         self.assertFalse(registry.get("run_bash").read_only)
+
+    def test_tool_name_with_spaces_dots_and_slashes_is_sanitised(self):
+        # Issue #52 criterion 1: names must match ^[a-zA-Z0-9_-]{1,64}$.
+        import re
+        pattern = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+        for raw, expected in [
+            ("my server__do thing", "my_server__do_thing"),
+            ("srv__tool.with.dots", "srv__tool_with_dots"),
+            ("srv__a/b", "srv__a_b"),
+        ]:
+            tool = tools.Tool(raw, "d", {"type": "object", "properties": {}},
+                              lambda **kwargs: "ok")
+            self.assertEqual(tool.name, expected)
+            self.assertTrue(pattern.match(tool.schema()["function"]["name"]))
+            self.assertEqual(tool.func(), "ok")
+
+    def test_long_tool_name_is_truncated_with_deterministic_hash(self):
+        # Issue #52 criterion 1: >64 chars -> <=64, deterministic,
+        # prefix + short hash of the original so long names that
+        # share a prefix cannot collide.
+        import re
+        pattern = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+        long_a = "a" * 70 + "b"
+        long_b = "a" * 70 + "c"
+        name_a = tools.sanitize_tool_name(long_a)
+        name_b = tools.sanitize_tool_name(long_b)
+        self.assertLessEqual(len(name_a), 64)
+        self.assertTrue(pattern.match(name_a))
+        self.assertTrue(pattern.match(name_b))
+        self.assertEqual(name_a, tools.sanitize_tool_name(long_a))
+        self.assertNotEqual(name_a, name_b)
+        self.assertTrue(name_a.startswith("a" * 20))
+        tool = tools.Tool(long_a, "d", {"type": "object", "properties": {}},
+                          lambda **kwargs: "ok")
+        self.assertEqual(tool.name, name_a)
+
+    def test_tool_parameters_are_normalised_to_plain_object_schema(self):
+        # Issue #52 criterion 2: type forced to "object", properties
+        # a dict, $schema dropped, required a list of strings.
+        tool = tools.Tool(
+            "srv__tool", "d",
+            {"$schema": "http://json-schema.org/draft-07/schema#",
+             "type": ["object", "null"], "properties": "nope",
+             "required": "text"},
+            lambda **kwargs: "ok")
+        params = tool.schema()["function"]["parameters"]
+        self.assertEqual(params["type"], "object")
+        self.assertEqual(params["properties"], {})
+        self.assertNotIn("$schema", params)
+        self.assertEqual(params["required"], [])
+        tool2 = tools.Tool(
+            "srv__tool2", "d",
+            {"type": ["object", "null"],
+             "properties": {"text": {"type": "string"}},
+             "required": ["text", 42, None]},
+            lambda **kwargs: "ok")
+        params2 = tool2.schema()["function"]["parameters"]
+        self.assertEqual(params2["type"], "object")
+        self.assertEqual(params2["properties"], {"text": {"type": "string"}})
+        self.assertEqual(params2["required"], ["text"])
+        self.assertEqual(tools.normalize_parameters(None),
+                         {"type": "object", "properties": {}})
+        self.assertEqual(tools.normalize_parameters("nope"),
+                         {"type": "object", "properties": {}})
+
+    def test_builtin_tool_schemas_are_byte_identical(self):
+        # Issue #52 criterion 4: valid built-ins pass through unchanged.
+        import json
+        registry = tools.default_registry(tools.Containment("/tmp"))
+        expected = [
+            {"type": "function", "function": {"name": "read_file", "description": "Read a text file from the workspace and return its contents.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "offset": {"type": "integer", "description": "first line to return (0-based)"}, "limit": {"type": "integer", "description": "how many lines to return"}}, "required": ["path"]}}},
+            {"type": "function", "function": {"name": "write_file", "description": "Write text to a file in the workspace, replacing it.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}},
+            {"type": "function", "function": {"name": "edit_file", "description": "Replace an exact string in a file. Fails unless the match is unique.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "old_string": {"type": "string"}, "new_string": {"type": "string"}, "replace_all": {"type": "boolean"}}, "required": ["path", "old_string", "new_string"]}}},
+            {"type": "function", "function": {"name": "run_bash", "description": "Run a shell command in the workspace and return exit code, stdout and stderr.", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+        ]
+        self.assertEqual(registry.schemas(), expected)
+        self.assertEqual([json.dumps(s) for s in registry.schemas()],
+                         [json.dumps(s) for s in expected])
 
 
 if __name__ == "__main__":
