@@ -113,6 +113,81 @@ class AskTests(unittest.TestCase):
                 "write_file", {"path": "src/other.py", "content": "y"}).allowed)
 
 
+class ShellMetacharacterTests(unittest.TestCase):
+    """Issue #10: allow globs must not swallow shell metacharacters."""
+
+    def test_metacharacter_commands_are_not_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        commands = [
+            "ls ; id",
+            "ls && id",
+            "ls | id",
+            "ls > x",
+            "ls < /etc/passwd",
+            "ls $(id)",
+            "ls `id`",
+            "ls -la\nid",
+            "ls -la\rid",
+            "cat > .macroharness/policy.json",
+            "cat > .macroharness/policy.json <<'EOF'\n{}\nEOF",
+            "git status ; id",
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertNotEqual(verb, ALLOW)
+
+    def test_plain_commands_still_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["ls -la", "git status --short", "git status"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertEqual(verb, ALLOW)
+
+    def test_allow_glob_falls_through_to_ask_for_metacharacters(self):
+        rules = [
+            {"tool": "run_bash", "arg": "ls *", "verb": ALLOW},
+            {"tool": "run_bash", "arg": "echo *", "verb": ALLOW},
+            {"tool": "*", "arg": "*", "verb": ASK},
+        ]
+        _policy, permissions_ = console(rules)
+        for command in ["ls ; id", "ls $HOME", "ls ${HOME}", "echo $HOME"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertEqual(verb, ASK)
+        # rule_matches itself reflects the guard for allow globs.
+        allow_glob = {"tool": "run_bash", "arg": "ls *", "verb": ALLOW}
+        self.assertFalse(permissions.rule_matches(
+            allow_glob, "run_bash", "ls ; id"))
+        self.assertTrue(permissions.rule_matches(
+            allow_glob, "run_bash", "ls -la"))
+
+    def test_derive_rule_keeps_metacharacter_commands_exact(self):
+        commands = [
+            "ls < /etc/passwd",
+            "ls -la\nid",
+            "ls -la\rid",
+            "echo $HOME",
+            "echo ${HOME}",
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    permissions.derive_rule(
+                        "run_bash", {"command": command}),
+                    {"tool": "run_bash", "arg": command, "verb": ALLOW})
+
+    def test_exact_allow_rule_matches_only_the_exact_metacharacter_command(self):
+        rule = {"tool": "run_bash", "arg": "ls; rm -rf /", "verb": ALLOW}
+        self.assertTrue(permissions.rule_matches(
+            rule, "run_bash", "ls; rm -rf /"))
+        self.assertFalse(permissions.rule_matches(
+            rule, "run_bash", "ls; id"))
+
+
 class DerivationTests(unittest.TestCase):
     def test_bash_rule_widens_to_the_first_token(self):
         self.assertEqual(
@@ -164,6 +239,53 @@ class LoadTests(unittest.TestCase):
             with self.assertRaises(PolicyError):
                 permissions.load_policy(path)
 
+    def test_env_allow_string_fails_closed(self):
+        # Issue #11: a bare string was iterated per character.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": [],
+                "env_allow": "DEEPSEEK_API_KEY"})
+            with self.assertRaises(PolicyError) as caught:
+                permissions.load_policy(path)
+            self.assertIn(path, str(caught.exception))
+            self.assertIn("env_allow", str(caught.exception))
+
+    def test_env_allow_non_string_entry_fails_closed(self):
+        # Issue #11: [123] crashed later with a TypeError in tools.py.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": [],
+                "env_allow": [123]})
+            with self.assertRaises(PolicyError) as caught:
+                permissions.load_policy(path)
+            self.assertIn(path, str(caught.exception))
+            self.assertIn("env_allow", str(caught.exception))
+
+    def test_env_allow_valid_list_loads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": [],
+                "env_allow": ["DEEPSEEK_API_KEY"]})
+            self.assertEqual(permissions.load_policy(path)["env_allow"],
+                             ["DEEPSEEK_API_KEY"])
+
+    def test_unsupported_version_fails_closed(self):
+        # Issue #11: version other than 1 must be rejected, naming file.
+        for bad in (2, "1", 1.0, True, None):
+            with tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "policy.json")
+                permissions.write_policy(path, {"version": bad, "rules": []})
+                with self.assertRaises(PolicyError) as caught:
+                    permissions.load_policy(path)
+                self.assertIn(path, str(caught.exception))
+                self.assertIn("version", str(caught.exception))
+
+    def test_missing_version_is_backward_compatible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"rules": []})
+            self.assertEqual(permissions.load_policy(path)["rules"], [])
+
     def test_ensure_policy_writes_the_default_once(self):
         with tempfile.TemporaryDirectory() as directory:
             path = permissions.ensure_policy(directory)
@@ -189,6 +311,43 @@ class LoadTests(unittest.TestCase):
     def test_trust_policy_refuses_when_there_is_nobody_to_ask(self):
         with tempfile.TemporaryDirectory() as directory:
             path = permissions.ensure_policy(directory)
+            with self.assertRaises(PolicyError):
+                permissions.trust_policy(directory, path, interactive=False,
+                                         out=lambda _: None)
+
+    def test_trust_policy_treats_non_object_trusted_file_as_untrusted(self):
+        for content in ("[]", '"x"', "123", "null"):
+            with self.subTest(content=content):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = permissions.ensure_policy(directory)
+                    with open(os.path.join(directory, "trusted.json"), "w") as handle:
+                        handle.write(content)
+                    # Non-interactive: refuses, never AttributeError.
+                    with self.assertRaises(PolicyError):
+                        permissions.trust_policy(directory, path, interactive=False,
+                                                 out=lambda _: None)
+                    # Interactive: reprompts, and accepting rewrites trusted.json
+                    # as an object that is honoured on the next call.
+                    asks = []
+
+                    def prompt(_question):
+                        asks.append(1)
+                        return True
+
+                    permissions.trust_policy(directory, path, prompt_fn=prompt,
+                                             out=lambda _: None)
+                    self.assertEqual(len(asks), 1)
+                    permissions.trust_policy(directory, path, prompt_fn=prompt,
+                                             out=lambda _: None)
+                    self.assertEqual(len(asks), 1)
+
+    def test_trust_policy_validates_policy_even_when_digest_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": [
+                {"tool": "*", "arg": "*", "verb": "maybe"}]})
+            with open(os.path.join(directory, "trusted.json"), "w") as handle:
+                json.dump({"policy_sha256": permissions.policy_digest(path)}, handle)
             with self.assertRaises(PolicyError):
                 permissions.trust_policy(directory, path, interactive=False,
                                          out=lambda _: None)

@@ -16,10 +16,13 @@ import subprocess
 import threading
 import time
 
+from .permissions import PolicyError
 from .tools import Tool
 
 PROTOCOL_VERSION = "2024-11-05"
 DESCRIPTION_LIMIT = 400
+STDERR_TAIL_LIMIT = 8 * 1024
+POLL_INTERVAL = 0.05
 
 
 class McpError(Exception):
@@ -42,6 +45,10 @@ class McpServer:
         self._inbox = queue.Queue()
         self._next_id = 0
         self._lock = threading.Lock()
+        self._stderr_tail = ""
+        self._stdout_eof = threading.Event()
+        self._stdout_thread = None
+        self._stderr_thread = None
 
     def start(self):
         command = [self.spec["command"]] + list(self.spec.get("args") or [])
@@ -52,29 +59,90 @@ class McpServer:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, bufsize=1,
         )
-        threading.Thread(target=self._read_stdout, daemon=True).start()
+        self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
         self._request("initialize", {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
             "clientInfo": {"name": "macro-harness", "version": "0.1.0"},
         })
         self._notify("notifications/initialized", {})
-        result = self._request("tools/list", {}) or {}
-        return result.get("tools") or []
+        # Issue #12: follow tools/list pagination until no nextCursor.
+        tools = []
+        cursor = None
+        seen_cursors = set()
+        while True:
+            params = {} if cursor is None else {"cursor": cursor}
+            result = self._request("tools/list", params) or {}
+            if not isinstance(result, dict):
+                break
+            tools.extend(result.get("tools") or [])
+            cursor = result.get("nextCursor")
+            if not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+        return tools
 
     def _read_stdout(self):
-        for line in self.process.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                self._inbox.put(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+        try:
+            for line in self.process.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                # Issue #12: non-object lines (e.g. [1,2,3]) are not
+                # JSON-RPC messages; ignore them instead of crashing.
+                if not isinstance(message, dict):
+                    continue
+                self._inbox.put(message)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._stdout_eof.set()
+
+    def _drain_stderr(self):
+        # Keep draining even though nobody reads this: an undrained pipe
+        # fills (64 KiB) and a logging server then blocks forever.
+        # os.read (not the text wrapper's read) returns whatever is
+        # available instead of blocking to fill a buffer, so the tail
+        # stays current even for output without newlines.
+        try:
+            fd = self.process.stderr.fileno()
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                tail = self._stderr_tail.encode("utf-8", "replace") + chunk
+                if len(tail) > STDERR_TAIL_LIMIT:
+                    tail = tail[-STDERR_TAIL_LIMIT:]
+                self._stderr_tail = tail.decode("utf-8", "replace")
+        except (OSError, ValueError):
+            pass
+
+    def _gone_message(self, context):
+        tail = self._stderr_tail.strip()
+        detail = ("; stderr: %s" % tail[-500:]) if tail else ""
+        if self.process is not None and self.process.poll() is not None:
+            return "%s: server exited (exit %s) %s%s" % (
+                self.name, self.process.returncode, context, detail)
+        return "%s: server closed stdout (EOF) %s%s" % (self.name, context, detail)
+
+    def _server_gone(self):
+        if self.process is None:
+            return False
+        return self._stdout_eof.is_set() or self.process.poll() is not None
 
     def _send(self, payload):
-        self.process.stdin.write(json.dumps(payload) + "\n")
-        self.process.stdin.flush()
+        try:
+            self.process.stdin.write(json.dumps(payload) + "\n")
+            self.process.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as error:
+            raise McpError(self._gone_message("while sending request")) from error
 
     def _request(self, method, params):
         with self._lock:
@@ -88,9 +156,27 @@ class McpServer:
                 if remaining <= 0:
                     raise McpError("%s: timed out waiting for %s" % (self.name, method))
                 try:
-                    message = self._inbox.get(timeout=remaining)
+                    message = self._inbox.get(timeout=min(remaining, POLL_INTERVAL))
                 except queue.Empty:
-                    raise McpError("%s: timed out waiting for %s" % (self.name, method))
+                    if not self._server_gone():
+                        continue
+                    # The server is gone; give the reader a brief chance
+                    # to deliver a reply it buffered before exiting.
+                    self._stdout_eof.wait(timeout=0.2)
+                    while True:
+                        try:
+                            message = self._inbox.get_nowait()
+                        except queue.Empty:
+                            raise McpError(self._gone_message(
+                                "while waiting for %s" % method))
+                        if not isinstance(message, dict):
+                            continue
+                        if message.get("id") == request_id:
+                            break
+                    else:
+                        continue
+                if not isinstance(message, dict):
+                    continue  # non-object line; not a JSON-RPC message
                 if message.get("id") != request_id:
                     continue  # a notification or a stale reply
                 if message.get("error"):
@@ -123,12 +209,19 @@ class McpServer:
                 self.process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.process.kill()
+                try:
+                    self.process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
         for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
             try:
                 if stream is not None and not stream.closed:
                     stream.close()
             except OSError:
                 pass
+        for thread in (self._stdout_thread, self._stderr_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=1)
 
 
 def _as_tool(server, spec):
@@ -149,8 +242,24 @@ def _as_tool(server, spec):
 
 def load_servers(registry, config, root, out=print, attempts=2):
     """Start every configured server and register its tools. Fail soft."""
+    # Issue #11: the top-level shape is a startup error (PolicyError);
+    # a single bad server spec below stays fail-soft.
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise PolicyError(
+            "mcp config must be an object, got %s" % type(config).__name__)
+    servers = config.get("servers", {})
+    if not isinstance(servers, dict):
+        raise PolicyError(
+            "mcp config 'servers' must be an object, got %s"
+            % type(servers).__name__)
     opened = []
-    for name, spec in (config or {}).get("servers", {}).items():
+    for name, spec in servers.items():
+        if not isinstance(spec, dict):
+            out("mcp: %s unavailable: server spec must be an object, got %r"
+                % (name, spec))
+            continue
         tools = None
         for attempt in range(1, attempts + 1):
             server = McpServer(name, spec, root)

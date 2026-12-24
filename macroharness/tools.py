@@ -11,6 +11,8 @@ import os
 import signal
 import subprocess
 
+from .permissions import PolicyError
+
 MAX_TOOL_OUTPUT = 8000
 ENV_ALLOW = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR")
 
@@ -86,7 +88,22 @@ class Containment:
     def __init__(self, root, timeout=60, env_allow=()):
         self.root = os.path.realpath(root)
         self.timeout = timeout
-        self.env_allow = tuple(env_allow)
+        # Issue #11: a bare string would otherwise be iterated per
+        # character, and non-strings crash env() with a TypeError.
+        if env_allow is None:
+            env_allow = ()
+        if isinstance(env_allow, (str, bytes)):
+            raise PolicyError(
+                "env_allow must be a list of strings, not a single string")
+        try:
+            env_allow = tuple(env_allow)
+        except TypeError:
+            raise PolicyError("env_allow must be a list of strings")
+        for item in env_allow:
+            if not isinstance(item, str):
+                raise PolicyError(
+                    "env_allow entries must be strings, got %r" % (item,))
+        self.env_allow = env_allow
 
     def resolve(self, path):
         candidate = os.path.realpath(os.path.join(self.root, str(path or "")))
@@ -155,7 +172,8 @@ def _run_bash(containment, command):
         kwargs["start_new_session"] = True
     process = subprocess.Popen(
         command, shell=True, cwd=containment.root, env=containment.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace", **kwargs
     )
     try:
         stdout, stderr = process.communicate(timeout=containment.timeout)

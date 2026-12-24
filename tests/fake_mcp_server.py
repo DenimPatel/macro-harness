@@ -7,6 +7,20 @@ tools/call, with one read-only `echo` tool.
 import json
 import sys
 
+MODE = ""
+
+def _tool(name):
+    return {
+        "name": name,
+        "description": "%s tool." % name,
+        "inputSchema": {
+            "type": "object",
+            "properties": {"text": {"type": "string"}},
+            "required": ["text"],
+        },
+        "annotations": {"readOnlyHint": True},
+    }
+
 TOOLS = [{
     "name": "echo",
     "description": "Echo the given text back.",
@@ -25,7 +39,14 @@ def respond(message):
         result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
                   "serverInfo": {"name": "fake", "version": "0"}}
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        if MODE == "paged":
+            cursor = (message.get("params") or {}).get("cursor")
+            if cursor == "page2":
+                result = {"tools": [_tool("t2")]}
+            else:
+                result = {"tools": [_tool("t1")], "nextCursor": "page2"}
+        else:
+            result = {"tools": TOOLS}
     elif method == "tools/call":
         arguments = (message.get("params") or {}).get("arguments") or {}
         result = {"content": [{"type": "text", "text": "echo: %s" % arguments.get("text", "")}]}
@@ -36,6 +57,28 @@ def respond(message):
 
 
 def main():
+    global MODE
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    MODE = mode
+    if mode == "listline":
+        # Non-object JSON lines before any reply (issue #12).
+        sys.stdout.write("[1,2,3]\n")
+        sys.stdout.write('"noise"\n')
+        sys.stdout.write("42\n")
+        sys.stdout.write("null\n")
+        sys.stdout.flush()
+    if mode == "crash":
+        sys.stderr.write("fake server crashing\n")
+        sys.stderr.flush()
+        sys.exit(3)
+    if mode == "flood":
+        # >256 KiB of stderr before answering anything: fills the pipe
+        # buffer many times over, so an undrained stderr deadlocks.
+        line = "x" * 1023 + "\n"
+        for _ in range(300):
+            sys.stderr.write(line)
+        sys.stderr.write("FLOOD-TAIL-MARKER\n")
+        sys.stderr.flush()
     for line in sys.stdin:
         line = line.strip()
         if not line:

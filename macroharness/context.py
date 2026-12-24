@@ -12,6 +12,8 @@ boundary exists.
 
 import json
 
+from .model import ModelError
+
 CHARS_PER_TOKEN = 4
 CONTEXT_LIMIT = 64_000
 COMPACT_AT = int(CONTEXT_LIMIT * 0.75)
@@ -96,7 +98,17 @@ def fold_boundary(messages, keep_recent=KEEP_RECENT):
     while boundary < len(messages) and messages[boundary].get("role") == "tool":
         boundary += 1
     if boundary >= len(messages):
-        return None
+        # The keep-recent window lands in a trailing tool-result run, so
+        # walking forward runs off the end. Walk back to the nearest
+        # earlier safe boundary instead: the assistant message issuing
+        # those calls, kept whole with its results. A boundary is safe
+        # when it is > 1 (something is actually folded) and the message
+        # at it is not a tool result (no pair is split).
+        boundary -= 1
+        while boundary > 1 and messages[boundary].get("role") == "tool":
+            boundary -= 1
+        if boundary <= 1 or messages[boundary].get("role") == "tool":
+            return None
     return boundary
 
 
@@ -122,7 +134,8 @@ def compact(messages, model, accounting, budget=None):
     """Fold the old half of the context into one summary message.
 
     Returns (messages, event). event is None when nothing safe could be folded,
-    and the caller should say so rather than pretending it compacted.
+    when the summarizer fails, or when the summary is not shorter than the
+    folded text; the caller should say so rather than pretending it compacted.
     """
     boundary = fold_boundary(messages)
     if boundary is None:
@@ -135,16 +148,24 @@ def compact(messages, model, accounting, budget=None):
     ]
     if budget is not None and accounting.total >= budget:
         return messages, None
-    completion = model.complete(request, [])
+    try:
+        completion = model.complete(request, [])
+    except ModelError:
+        # Compaction is best-effort: a failed summarizer must not crash the
+        # turn (auto-compact) or the REPL (/compact). Leave messages intact.
+        return messages, None
     accounting.add(completion.usage, request, completion.message)
     summary = (completion.message.get("content") or "").strip()
     if not summary:
         return messages, None
+    summary_message = {"role": "system",
+                       "content": "[summary of %d earlier messages] %s"
+                                  % (len(folded), summary)}
+    if estimate_tokens([summary_message]) >= estimate_tokens(folded):
+        # A summary no shorter than what it replaces only grows the context.
+        return messages, None
     folded_indexes = list(range(1, boundary))
-    new_messages = ([messages[0],
-                     {"role": "system", "content": "[summary of %d earlier messages] %s"
-                      % (len(folded), summary)}]
-                    + messages[boundary:])
+    new_messages = [messages[0], summary_message] + messages[boundary:]
     event = {
         "t": "compact",
         "folded": folded_indexes,

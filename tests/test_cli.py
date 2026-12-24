@@ -1,12 +1,17 @@
 """The CLI surface: wiring a workspace, the API key check, and the REPL."""
 
+import contextlib
+import io
+import json
 import os
 import tempfile
 import unittest
 from unittest import mock
 
 from macroharness import __main__ as cli
+from macroharness.model import ModelError
 from macroharness.permissions import PolicyError
+from tests.test_context import padded, conversation
 from tests.fake_model import Collector, ScriptedModel, assistant, build_harness
 
 
@@ -61,6 +66,44 @@ class BuildTests(unittest.TestCase):
                       model=ScriptedModel([assistant("hi")]), out=Collector())
         self.assertIn("not trusted", str(caught.exception))
 
+    def test_load_mcp_config_rejects_non_object_top_level(self):
+        # Issue #11: top-level non-object must raise PolicyError.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mcp.json")
+            with open(path, "w") as handle:
+                json.dump([], handle)
+            with self.assertRaises(PolicyError) as caught:
+                cli.load_mcp_config(path)
+            self.assertIn(path, str(caught.exception))
+
+    def test_load_mcp_config_rejects_non_object_servers(self):
+        # Issue #11: {"servers": []} must raise PolicyError, not crash.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mcp.json")
+            with open(path, "w") as handle:
+                json.dump({"servers": []}, handle)
+            with self.assertRaises(PolicyError) as caught:
+                cli.load_mcp_config(path)
+            self.assertIn(path, str(caught.exception))
+            self.assertIn("servers", str(caught.exception))
+
+    def test_load_mcp_config_accepts_valid_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mcp.json")
+            with open(path, "w") as handle:
+                json.dump({"servers": {}}, handle)
+            self.assertEqual(cli.load_mcp_config(path), {"servers": {}})
+
+    def test_build_rejects_bad_env_allow_policy(self):
+        # Issue #11 end-to-end: bad env_allow in policy.json fails build.
+        state = os.path.join(self.root, ".macroharness")
+        os.makedirs(state, exist_ok=True)
+        with open(os.path.join(state, "policy.json"), "w") as handle:
+            json.dump({"version": 1, "rules": [],
+                       "env_allow": "DEEPSEEK_API_KEY"}, handle)
+        with self.assertRaises(PolicyError):
+            self.build()
+
     def test_resume_of_an_unknown_session_is_an_error(self):
         with self.assertRaises(PolicyError):
             self.build("--resume", "no-such-session")
@@ -111,12 +154,113 @@ class MetaTests(unittest.TestCase):
         harness, _model, out = build_harness(self.root, [assistant("hi")])
         self.assertTrue(cli.meta(harness, "/exit", out))
 
+    def test_compact_with_failing_summarizer_keeps_repl_running(self):
+        harness, _model, out = build_harness(self.root, [ModelError("boom")])
+        harness.messages = padded(conversation())
+        before = list(harness.messages)
+        with mock.patch("builtins.input", side_effect=["/compact", "/exit"]):
+            cli.repl(harness, out=out)
+        self.assertIn("compact", out.text)
+        self.assertEqual(harness.messages, before)
+
     def test_repl_runs_a_turn_then_exits(self):
         harness, _model, out = build_harness(self.root, [assistant("hello")])
         with mock.patch("builtins.input", side_effect=["hi", "/exit"]):
             cli.repl(harness, out=out)
         self.assertIn("hello", out.text)
         self.assertIn("/tokens", out.text)
+
+
+class Issue19Tests(unittest.TestCase):
+    """Issue #19: bad CLI values, bad workspace, and ModelError handling."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = os.path.realpath(self.directory.name)
+
+    def test_nonpositive_max_steps_rejected_before_build(self):
+        for value in ("0", "-1"):
+            with self.subTest(value=value):
+                stderr = io.StringIO()
+                with mock.patch.object(cli, "build") as build:
+                    with contextlib.redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit) as caught:
+                            cli.main(["--workspace", self.root,
+                                      "--max-steps", value, "hi"])
+                self.assertNotIn(caught.exception.code, (0, None))
+                self.assertIn("--max-steps", stderr.getvalue())
+                self.assertIn("positive", stderr.getvalue())
+                build.assert_not_called()
+
+    def test_nonpositive_budget_rejected_before_build(self):
+        for value in ("0", "-5"):
+            with self.subTest(value=value):
+                stderr = io.StringIO()
+                with mock.patch.object(cli, "build") as build:
+                    with contextlib.redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit) as caught:
+                            cli.main(["--workspace", self.root,
+                                      "--budget", value, "hi"])
+                self.assertNotIn(caught.exception.code, (0, None))
+                self.assertIn("--budget", stderr.getvalue())
+                self.assertIn("positive", stderr.getvalue())
+                build.assert_not_called()
+
+    def test_workspace_that_is_a_file_is_a_clean_error(self):
+        path = os.path.join(self.root, "a-file")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("not a directory")
+        with self.assertRaises(SystemExit) as caught:
+            cli.main(["--workspace", path, "hi"])
+        # sys.exit(message) exits 1 at process level; the message is the code.
+        self.assertNotIn(caught.exception.code, (0, None))
+        self.assertIn(path, str(caught.exception.code))
+        self.assertNotIn("Traceback", str(caught.exception.code))
+
+    def test_workspace_under_a_file_cannot_be_created_cleanly(self):
+        path = os.path.join(self.root, "a-file")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("not a directory")
+        workspace = os.path.join(path, "subdir")
+        with self.assertRaises(SystemExit) as caught:
+            cli.main(["--workspace", workspace, "hi"])
+        self.assertNotIn(caught.exception.code, (0, None))
+        self.assertIn(workspace, str(caught.exception.code))
+        self.assertNotIn("Traceback", str(caught.exception.code))
+
+    def test_nonexistent_workspace_under_writable_parent_is_created(self):
+        workspace = os.path.join(self.root, "new", "nested")
+        args = cli.build_parser().parse_args(["--workspace", workspace])
+        harness = cli.build(args, model=ScriptedModel([assistant("hi")]),
+                            trust_prompt=lambda _q: True, out=Collector())
+        self.addCleanup(harness.close)
+        self.assertTrue(os.path.isdir(workspace))
+        self.assertEqual(harness.root, workspace)
+
+    def test_repl_model_error_prints_and_continues(self):
+        harness, _model, out = build_harness(
+            self.root, [ModelError("provider down"), assistant("back again")])
+        with mock.patch("builtins.input",
+                        side_effect=["hi", "again", "/exit"]):
+            cli.repl(harness, out=out)
+        self.assertIn("provider down", out.text)
+        self.assertIn("back again", out.text)
+
+    def test_one_shot_model_error_exits_nonzero_cleanly(self):
+        harness, _model, out = build_harness(
+            self.root, [ModelError("provider down")])
+        with mock.patch.object(cli, "build", return_value=harness):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(["summarize this"])
+        self.assertNotIn(caught.exception.code, (0, None))
+        self.assertIn("provider down", str(caught.exception.code))
+        self.assertNotIn("Traceback", str(caught.exception.code))
+
+    def test_meta_empty_line_does_not_crash(self):
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+        self.assertFalse(cli.meta(harness, "", out))
+        self.assertFalse(cli.meta(harness, "   ", out))
 
 
 if __name__ == "__main__":

@@ -77,6 +77,18 @@ class ToolTests(unittest.TestCase):
         self.addCleanup(os.environ.pop, "MACRO_TEST_SECRET", None)
         self.assertNotIn("leaked", self.call("run_bash", command="echo $MACRO_TEST_SECRET"))
 
+    def test_bash_non_utf8_output_is_replaced_not_raised(self):
+        command = (
+            "%s -c \"import sys; "
+            "sys.stdout.buffer.write(b'ok\\xff\\xfe\\n'); "
+            "sys.stderr.buffer.write(b'err\\xff\\n')\"" % sys.executable
+        )
+        result = self.call("run_bash", command=command)
+        self.assertIn("exit 0", result)
+        self.assertIn("ok", result)
+        self.assertIn("err", result)
+        self.assertIn("\ufffd", result)
+
     def test_bash_timeout_kills_the_process(self):
         containment = tools.Containment(self.root, timeout=1)
         registry = tools.default_registry(containment)

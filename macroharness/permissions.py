@@ -18,7 +18,7 @@ import os
 ALLOW, ASK, DENY = "allow", "ask", "deny"
 VERBS = (ALLOW, ASK, DENY)
 FILE_TOOLS = ("read_file", "write_file", "edit_file")
-SHELL_METACHARACTERS = (";", "&", "|", ">", "`", "$(")
+SHELL_METACHARACTERS = (";", "&", "|", ">", "<", "`", "$(", "$", "\n", "\r")
 
 DEFAULT_RULES = [
     {"tool": "read_file", "arg": "*", "verb": ALLOW},
@@ -95,6 +95,18 @@ def load_policy(path):
         raise PolicyError("cannot read %s: %s" % (path, error))
     if not isinstance(data, dict):
         raise PolicyError("%s must contain a JSON object" % path)
+    # Issue #11: a present version must be exactly int 1 (bool/float/str
+    # rejected); a missing version is treated as 1 for backward compat.
+    if "version" in data and (type(data["version"]) is not int
+                              or data["version"] != 1):
+        raise PolicyError("%s has unsupported version %r, expected 1"
+                          % (path, data["version"]))
+    if "env_allow" in data:
+        env_allow = data["env_allow"]
+        if (not isinstance(env_allow, list)
+                or not all(isinstance(item, str) for item in env_allow)):
+            raise PolicyError(
+                "%s has invalid 'env_allow': must be a list of strings" % path)
     rules = data.get("rules")
     if not isinstance(rules, list):
         raise PolicyError("%s must have a 'rules' list" % path)
@@ -144,9 +156,16 @@ def trust_policy(state_dir, path, prompt_fn=None, interactive=True, out=print):
                 trusted = json.load(handle)
         except (OSError, json.JSONDecodeError):
             trusted = {}
+    if not isinstance(trusted, dict):
+        # A trusted.json that is valid JSON but not an object (``[]``, ``"x"``,
+        # ``123``, ``null`` ...) is untrusted, not an error: fall through to
+        # the prompt / refusal below instead of crashing on ``.get``.
+        trusted = {}
+    # Validate the policy before honouring a remembered digest: a matching
+    # trusted entry must never let a malformed policy through unchecked.
+    rules = load_policy(path)["rules"]
     if trusted.get("policy_sha256") == digest:
         return
-    rules = load_policy(path)["rules"]
     out("policy: %s defines %d rule(s):" % (path, len(rules)))
     for rule in rules:
         out("  %-5s %-30s %s" % (rule["verb"], rule["tool"], rule["arg"]))
@@ -167,10 +186,27 @@ def primary_arg(tool, arguments):
     return json.dumps(arguments, sort_keys=True)
 
 
+def _has_shell_metacharacters(command):
+    return any(token in command for token in SHELL_METACHARACTERS)
+
+
 def rule_matches(rule, tool, argument):
     if not fnmatch.fnmatchcase(tool, rule["tool"]):
         return False
     pattern = rule["arg"]
+    # An exact pattern matches only itself, metacharacters included: this is
+    # what derive_rule produces for a command it refuses to widen.
+    if argument == pattern:
+        return True
+    # Issue #10: a glob allow for run_bash must not swallow a command that
+    # carries shell metacharacters (``ls ; id``, ``cat > policy.json``,
+    # a heredoc, ``$VAR`` ...). Such a command falls through to the next
+    # rule (typically ask-all) instead of being silently allowed. Ask and
+    # deny globs are unaffected, so they still catch these commands.
+    if (tool == "run_bash" and rule.get("verb") == ALLOW
+            and any(char in pattern for char in "*?[")
+            and _has_shell_metacharacters(argument)):
+        return False
     if fnmatch.fnmatchcase(argument, pattern):
         return True
     # "git status *" should also cover a bare "git status".
@@ -187,7 +223,7 @@ def derive_rule(tool, arguments):
     """
     if tool == "run_bash":
         command = str(arguments.get("command") or "").strip()
-        if (not command or any(token in command for token in SHELL_METACHARACTERS)
+        if (not command or _has_shell_metacharacters(command)
                 or " " not in command):
             pattern = command
         else:

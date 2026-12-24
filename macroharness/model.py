@@ -6,11 +6,14 @@ here is still plain `urllib`, so the retry policy stays visible.
 """
 
 import json
+import math
 import random
 import socket
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 
 class ModelError(Exception):
@@ -30,6 +33,38 @@ class Completion:
         self.usage = usage or {}
 
 
+MAX_RETRY_AFTER = 60.0
+
+
+def _parse_retry_after(value):
+    """Parse a Retry-After header (delay-seconds or HTTP-date) to seconds.
+
+    Returns None when the value is absent or unparseable, otherwise a
+    delay clamped to [0, MAX_RETRY_AFTER] so a negative or absurd header
+    can never reach time.sleep.
+    """
+    if value is None:
+        return None
+    value = str(value).strip()
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    if math.isnan(seconds):
+        return None
+    return max(0.0, min(MAX_RETRY_AFTER, seconds))
+
+
 def with_retries(operation, max_retries=3, sleep=time.sleep, jitter=random.random, out=None):
     """Run `operation`, retrying only errors that mark themselves retryable."""
     for attempt in range(max_retries + 1):
@@ -41,27 +76,84 @@ def with_retries(operation, max_retries=3, sleep=time.sleep, jitter=random.rando
             delay = error.retry_after
             if delay is None:
                 delay = min(2 ** attempt, 8) + jitter()
+            else:
+                delay = max(0.0, min(MAX_RETRY_AFTER, float(delay)))
             if out is not None:
                 out("model: %s; retrying in %.1fs" % (error, delay))
             sleep(delay)
     raise AssertionError("unreachable")
 
 
+def _delta_text(content):
+    """Normalise a delta's ``content`` to text.
+
+    Providers send either a string or, for structured content, a list of
+    parts (``{"type": "text", "text": ...}`` dicts or plain strings). Join
+    the text out of a list; anything else is a malformed payload.
+    """
+    if content is None or isinstance(content, str):
+        return content or ""
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+                elif text is not None:
+                    raise ModelError(
+                        "model returned non-text content part: %r" % (item,))
+                # A part without text (e.g. an image) contributes no text.
+            elif item is not None:
+                raise ModelError(
+                    "model returned non-text content part: %r" % (item,))
+        return "".join(parts)
+    raise ModelError("model returned non-text delta content: %r" % (content,))
+
+
+def _delta_tool_calls(delta):
+    """Return a delta's tool_calls, rejecting a non-list payload."""
+    tool_calls = delta.get("tool_calls")
+    if tool_calls is None:
+        return []
+    if not isinstance(tool_calls, list):
+        raise ModelError(
+            "model returned non-list tool_calls: %r" % (tool_calls,))
+    return tool_calls
+
+
 def merge_tool_call(calls, part):
     """Fold a streamed tool_call delta into the call at its index."""
+    if not isinstance(part, dict):
+        raise ModelError("model returned non-object tool_call: %r" % (part,))
     index = part.get("index", len(calls))
+    if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+        raise ModelError("model returned bad tool_call index: %r" % (index,))
     while len(calls) <= index:
         calls.append({"id": "", "type": "function",
                       "function": {"name": "", "arguments": ""}})
     target = calls[index]
     if part.get("id"):
+        if not isinstance(part["id"], str):
+            raise ModelError("model returned non-text tool_call id: %r" % (part["id"],))
         target["id"] = part["id"]
     if part.get("type"):
+        if not isinstance(part["type"], str):
+            raise ModelError("model returned non-text tool_call type: %r" % (part["type"],))
         target["type"] = part["type"]
     function = part.get("function") or {}
+    if not isinstance(function, dict):
+        raise ModelError("model returned non-object tool_call function: %r" % (function,))
     if function.get("name"):
+        if not isinstance(function["name"], str):
+            raise ModelError("model returned non-text tool_call name: %r" % (function["name"],))
         target["function"]["name"] += function["name"]
     if function.get("arguments"):
+        if not isinstance(function["arguments"], str):
+            raise ModelError(
+                "model returned non-text tool_call arguments: %r" % (function["arguments"],))
         target["function"]["arguments"] += function["arguments"]
 
 
@@ -74,18 +166,31 @@ def assemble_message(chunks, on_text=None):
     message = {"role": "assistant", "content": ""}
     calls = []
     usage = {}
+    saw_valid = False
     for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        saw_valid = True
         if chunk.get("usage"):
             usage = chunk["usage"]
-        for choice in chunk.get("choices") or []:
+        choices = chunk.get("choices") or []
+        if not isinstance(choices, list):
+            raise ModelError("model returned non-list choices: %r" % (choices,))
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
             delta = choice.get("delta") or {}
-            text = delta.get("content")
+            if not isinstance(delta, dict):
+                raise ModelError("model returned non-object delta: %r" % (delta,))
+            text = _delta_text(delta.get("content"))
             if text:
                 message["content"] += text
                 if on_text is not None:
                     on_text(text)
-            for part in delta.get("tool_calls") or []:
+            for part in _delta_tool_calls(delta):
                 merge_tool_call(calls, part)
+    if not saw_valid:
+        raise ModelError("model returned no valid stream chunks", retryable=True)
     if calls:
         message["tool_calls"] = calls
     return message, usage
@@ -142,10 +247,7 @@ class Model:
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", "replace")
             retry_after = error.headers.get("Retry-After") if error.headers else None
-            try:
-                retry_after = float(retry_after) if retry_after else None
-            except ValueError:
-                retry_after = None
+            retry_after = _parse_retry_after(retry_after)
             retryable = error.code == 429 or error.code >= 500
             raise ModelError("HTTP %s: %s" % (error.code, body.strip()),
                              retryable=retryable, retry_after=retry_after)
@@ -160,16 +262,28 @@ class Model:
                 payload = json.loads(response.read())
             except json.JSONDecodeError as error:
                 raise ModelError("model returned invalid JSON: %s" % error)
+            except (TimeoutError, OSError) as error:
+                raise ModelError("failed to read model response: %s" % error,
+                                 retryable=True)
+        if not isinstance(payload, dict):
+            raise ModelError(
+                "model returned a non-object payload: %s" % json.dumps(payload)[:400])
         choices = payload.get("choices") or []
-        if not choices:
+        if not isinstance(choices, list) or not choices:
             raise ModelError("model returned no choices: %s" % json.dumps(payload)[:400])
-        return Completion(choices[0]["message"], payload.get("usage"))
+        first = choices[0]
+        if not isinstance(first, dict) or not isinstance(first.get("message"), dict):
+            raise ModelError(
+                "model returned no message: %s" % json.dumps(payload)[:400])
+        return Completion(first["message"], payload.get("usage"))
 
     def _stream(self, messages, tools, on_text):
         message = {"role": "assistant", "content": ""}
         calls = []
         usage = {}
         emitted = False
+        saw_valid = False
+        saw_done = False
         try:
             with self._open(messages, tools, True) as response:
                 for raw in response:
@@ -178,27 +292,51 @@ class Model:
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        saw_done = True
                         break
                     try:
                         chunk = json.loads(data)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    saw_valid = True
                     if chunk.get("usage"):
                         usage = chunk["usage"]
-                    for choice in chunk.get("choices") or []:
+                    choices = chunk.get("choices") or []
+                    if not isinstance(choices, list):
+                        raise ModelError(
+                            "model returned non-list choices: %r" % (choices,))
+                    for choice in choices:
+                        if not isinstance(choice, dict):
+                            continue
                         delta = choice.get("delta") or {}
-                        text = delta.get("content")
+                        if not isinstance(delta, dict):
+                            raise ModelError(
+                                "model returned non-object delta: %r" % (delta,))
+                        text = _delta_text(delta.get("content"))
                         if text:
                             message["content"] += text
                             emitted = True
                             if on_text is not None:
                                 on_text(text)
-                        for part in delta.get("tool_calls") or []:
+                        for part in _delta_tool_calls(delta):
                             merge_tool_call(calls, part)
+        except ModelError:
+            raise
         except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as error:
             reason = getattr(error, "reason", error)
             # Retrying after the user has seen half an answer would duplicate it.
             raise ModelError("stream failed: %s" % reason, retryable=not emitted)
+        if not saw_valid:
+            # Nothing usable arrived (empty stream, or only garbage lines):
+            # nothing was shown to the user, so a retry cannot duplicate it.
+            raise ModelError("model returned an empty stream", retryable=True)
+        if not saw_done:
+            # The connection ended mid-answer; retrying after text was
+            # already emitted would duplicate it.
+            raise ModelError("model stream ended before [DONE]",
+                             retryable=not emitted)
         if calls:
             message["tool_calls"] = calls
         return Completion(message, usage)

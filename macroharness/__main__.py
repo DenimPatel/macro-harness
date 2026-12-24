@@ -7,7 +7,7 @@ import sys
 
 from . import context, mcp, permissions, session as session_mod, tools as tools_mod
 from .loop import Harness
-from .model import Model
+from .model import Model, ModelError
 from .permissions import PolicyError
 from .subagents import task_tool
 
@@ -19,6 +19,18 @@ BANNER = ("macro-harness: the loop plus the layers. "
           "/compact /tokens /session /rules /exit")
 
 
+def positive_int(value):
+    """argparse type: an integer > 0, else a clear usage error (exit 2)."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("%r is not an integer" % value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(
+            "must be a positive integer (got %d)" % number)
+    return number
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="macroharness",
@@ -28,9 +40,9 @@ def build_parser():
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--api-key-env", default="DEEPSEEK_API_KEY")
-    parser.add_argument("--max-steps", type=int, default=16,
+    parser.add_argument("--max-steps", type=positive_int, default=16,
                         help="tool rounds per user turn (default: 16)")
-    parser.add_argument("--budget", type=int, default=None,
+    parser.add_argument("--budget", type=positive_int, default=None,
                         help="prompt+completion token budget for the session")
     parser.add_argument("--resume", nargs="?", const="latest", default=None,
                         metavar="SESSION", help="resume a session id, or the latest one")
@@ -55,9 +67,17 @@ def load_mcp_config(path):
         return mcp.default_config()
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+            data = json.load(handle)
     except (OSError, json.JSONDecodeError) as error:
         raise PolicyError("cannot read %s: %s" % (path, error))
+    # Issue #11: reject a non-object top level / non-object 'servers'
+    # here, naming the file, instead of crashing later in load_servers.
+    if not isinstance(data, dict):
+        raise PolicyError("%s must contain a JSON object" % path)
+    if "servers" in data and not isinstance(data["servers"], dict):
+        raise PolicyError(
+            "%s has invalid 'servers': must be an object" % path)
+    return data
 
 
 def stream_writer():
@@ -70,8 +90,15 @@ def stream_writer():
 def build(args, model=None, trust_prompt=None, out=print):
     """Assemble a harness. `model` is injectable so tests can run offline."""
     root = os.path.realpath(args.workspace or os.getcwd())
+    if os.path.exists(root) and not os.path.isdir(root):
+        raise PolicyError(
+            "error: workspace %s is not a directory" % root)
     state, sessions_dir = state_paths(root)
-    os.makedirs(sessions_dir, exist_ok=True)
+    try:
+        os.makedirs(sessions_dir, exist_ok=True)
+    except OSError as error:
+        raise PolicyError(
+            "error: cannot create workspace %s: %s" % (root, error))
     gitignore = os.path.join(state, ".gitignore")
     if not os.path.exists(gitignore):
         with open(gitignore, "w", encoding="utf-8") as handle:
@@ -129,11 +156,17 @@ def build(args, model=None, trust_prompt=None, out=print):
 
 def meta(harness, line, out):
     """Handle a /command. Returns True when the REPL should exit."""
-    command = line.split()[0]
+    parts = line.split()
+    if not parts:
+        return False
+    command = parts[0]
     if command in ("/exit", "/quit"):
         return True
     if command == "/compact":
-        harness.compact_context()
+        try:
+            harness.compact_context()
+        except Exception as error:  # a failed fold must not kill the REPL
+            out("[compact: failed (%s); continuing uncompacted]" % error)
     elif command == "/tokens":
         out(harness.accounting.report())
         out("context now: ~%d tokens (compaction at ~%d)"
@@ -169,6 +202,8 @@ def repl(harness, out=print):
             continue
         try:
             harness.run_user_turn(line)
+        except ModelError as error:
+            out("[error: %s; continuing]" % error)
         except KeyboardInterrupt:
             out("\n[turn interrupted; the session is kept]")
     harness.close()
@@ -186,6 +221,8 @@ def main(argv=None):
         return 0
     try:
         harness.run_user_turn(prompt)
+    except ModelError as error:
+        sys.exit("error: %s" % error)
     except KeyboardInterrupt:
         harness.out("\n[turn interrupted; the session is kept]")
     finally:

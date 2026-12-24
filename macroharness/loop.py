@@ -17,6 +17,7 @@ import time
 from . import context
 from .permissions import Permissions
 from .session import Session
+from .subagents import subagent_registry
 from .tools import decode_args, truncate
 
 MAX_PARALLEL_TOOLS = 4
@@ -24,7 +25,8 @@ SUBAGENT_MAX_STEPS = 8
 
 SUBAGENT_SYSTEM_PROMPT = (
     "You are a subagent handling one self-contained task.\n"
-    "You have read_file, write_file, edit_file, run_bash and task.\n"
+    "You have read_file, write_file, edit_file and run_bash.\n"
+    "You cannot delegate: a task call is refused.\n"
     "You cannot ask the user anything: any call that would need approval is denied.\n"
     "Read before you write, run what you write, and finish by reporting what you "
     "did and what you verified, in a few lines."
@@ -61,7 +63,7 @@ class Harness:
         self.on_text = on_text
         self.depth = depth
         self.mcp_servers = []
-        self.sub_count = 0
+        self.sub_count = getattr(session, "sub_count", 0) or 0
         self.last_reply = ""
         self.last_steps = 0
         self.last_turn_tokens = 0
@@ -141,24 +143,58 @@ class Harness:
             arguments, error = decode_args(function.get("arguments"))
             plans.append({"call": call, "name": name, "arguments": arguments,
                           "error": error, "tool": self.registry.get(name),
-                          "decision": None, "result": None, "ms": None})
+                          "decision": None, "result": None, "ms": None,
+                          "done": False})
         for plan in plans:
             if plan["error"] or plan["tool"] is None:
                 continue
             plan["decision"] = self.permissions.authorize(plan["name"], plan["arguments"])
 
-        runnable = [plan for plan in plans if not plan["error"]
-                    and plan["tool"] is not None and plan["decision"].allowed]
-        parallel = [plan for plan in runnable if plan["tool"].read_only]
-        if len(parallel) > 1:
+        def runnable(plan):
+            return (not plan["error"] and plan["tool"] is not None
+                    and plan["decision"] is not None
+                    and plan["decision"].allowed)
+
+        def invoke(plan):
+            plan["result"] = self._invoke(plan)
+            plan["done"] = True
+
+        def flush(segment):
+            if not segment:
+                return
+            if len(segment) == 1:
+                invoke(segment[0])
+                return
             with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(MAX_PARALLEL_TOOLS, len(parallel))) as pool:
-                futures = {pool.submit(self._invoke, plan): plan for plan in parallel}
+                    max_workers=min(MAX_PARALLEL_TOOLS, len(segment))) as pool:
+                futures = {pool.submit(self._invoke, plan): plan for plan in segment}
                 for future in concurrent.futures.as_completed(futures):
-                    futures[future]["result"] = future.result()
+                    plan = futures[future]
+                    plan["result"] = future.result()
+                    plan["done"] = True
+
+        # Execute in call order, in segments separated by mutating calls:
+        # consecutive runnable read-only calls run in parallel, but a
+        # runnable mutating call is a barrier -- every call before it
+        # finishes before it starts, and nothing after it starts until
+        # it finishes. Non-runnable calls (errors, unknown, denied) run
+        # no tool, so they are not barriers. Completion is tracked with
+        # "done", not "result is None": a tool may legitimately return
+        # None, and must still be invoked exactly once.
+        segment = []
         for plan in plans:
-            if plan["result"] is None:
-                plan["result"] = self._invoke(plan)
+            if runnable(plan) and plan["tool"].read_only:
+                segment.append(plan)
+            elif runnable(plan):  # mutating barrier
+                flush(segment)
+                segment = []
+                invoke(plan)
+            else:
+                invoke(plan)
+        flush(segment)
+        for plan in plans:
+            if not plan["done"]:
+                invoke(plan)
 
         # Invariant 2: exactly one result per call, appended in call order.
         for plan in plans:
@@ -206,10 +242,15 @@ class Harness:
 
     def compact_context(self):
         before = context.estimate_tokens(self.messages)
-        messages, event = context.compact(
-            self.messages, self.model, self.accounting, budget=self.budget)
+        try:
+            messages, event = context.compact(
+                self.messages, self.model, self.accounting, budget=self.budget)
+        except Exception as error:  # compaction must never crash the turn
+            self.out("[compact: failed (%s); continuing uncompacted]" % error)
+            return None
         if event is None:
-            self.out("[compact: nothing safe to fold]")
+            self.out("[compact: skipped (nothing safe to fold, summarizer "
+                     "failed, or summary not shorter than the folded text)]")
             return None
         self.messages = messages
         self.session.append(event)
@@ -221,6 +262,8 @@ class Harness:
 
     def spawn_subagent(self, prompt):
         """One nested loop with a fresh message list. Depth is capped at 1."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            return "error: prompt must be a non-empty string"
         if self.depth >= 1:
             return "error: subagents cannot spawn subagents"
         self.sub_count += 1
@@ -231,9 +274,18 @@ class Harness:
             self.permissions.policy, self.permissions.path,
             state_dir=self.permissions.state_dir, interactive=False,
             out=self.permissions.out)
+        # Bound at depth 1: this spawner always refuses, so a `task` call
+        # from inside the subagent gets the depth error and spawns nothing.
+        def sub_spawn(_prompt):
+            return "error: subagents cannot spawn subagents"
+        # The subagent must not share the parent registry: its `task` tool
+        # closes over this (depth-0) spawner, so a nested `task` call would
+        # spawn a sub-subagent. Give it a copy whose `task` is bound to the
+        # depth-1 spawner, which refuses; all other tools stay shared.
+        sub_registry = subagent_registry(self.registry, sub_spawn)
         sub = Harness(
             model=self.model,
-            registry=self.registry,
+            registry=sub_registry,
             permissions=sub_permissions,
             session=sub_session,
             accounting=self.accounting,  # shared: a subagent cannot outspend the parent

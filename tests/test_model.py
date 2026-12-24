@@ -1,6 +1,10 @@
 """Retries and streaming: the two layers that sit inside the model client."""
 
+import io
 import unittest
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from unittest import mock
 
 from macroharness import model as model_mod
 from macroharness.model import Model, ModelError, with_retries
@@ -20,6 +24,22 @@ class FakeResponse:
 
     def __iter__(self):
         return iter([(line + "\n").encode() for line in self._lines])
+
+
+class FakeBlockingResponse:
+    """Enough of an HTTP response for the blocking path."""
+
+    def __init__(self, payload):
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self):
+        return self._payload
 
 
 class RetryTests(unittest.TestCase):
@@ -73,6 +93,63 @@ class RetryTests(unittest.TestCase):
         with_retries(operation, sleep=slept.append, jitter=lambda: 0)
         self.assertEqual(slept, [7])
 
+    def _retry_after_from_header(self, value):
+        """Drive Model._open with a 429 carrying the given Retry-After."""
+        import urllib.error
+        from email.message import Message
+        headers = Message()
+        headers["Retry-After"] = value
+        error = urllib.error.HTTPError(
+            "http://example.invalid/chat/completions", 429, "slow down",
+            headers, io.BytesIO(b"slow down"))
+        client = Model("http://example.invalid", "m", "k", stream=False)
+        with mock.patch.object(model_mod.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaises(ModelError) as caught:
+                client._open([], [], False)
+        return caught.exception.retry_after
+
+    def test_retry_after_http_date_is_parsed(self):
+        when = datetime.now(timezone.utc) + timedelta(seconds=30)
+        retry_after = self._retry_after_from_header(format_datetime(when))
+        self.assertIsNotNone(retry_after)
+        self.assertGreaterEqual(retry_after, 0)
+        self.assertLessEqual(retry_after, 60)
+        self.assertAlmostEqual(retry_after, 30, delta=5)
+
+    def test_retry_after_negative_clamps_to_zero(self):
+        self.assertEqual(self._retry_after_from_header("-5"), 0.0)
+
+    def test_retry_after_above_sixty_clamps_to_sixty(self):
+        self.assertEqual(self._retry_after_from_header("999999"), 60.0)
+
+    def test_blocking_read_timeout_becomes_retryable_model_error(self):
+        class TimingOutResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def read(self):
+                raise TimeoutError("timed out")
+        client = Model("http://example.invalid", "m", "k", stream=False, max_retries=0)
+        client._open = lambda *_args: TimingOutResponse()
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertTrue(caught.exception.retryable)
+
+    def test_blocking_read_oserror_becomes_retryable_model_error(self):
+        class BrokenResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def read(self):
+                raise OSError("connection reset")
+        client = Model("http://example.invalid", "m", "k", stream=False, max_retries=0)
+        client._open = lambda *_args: BrokenResponse()
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertTrue(caught.exception.retryable)
+
     def test_backoff_grows(self):
         slept = []
 
@@ -124,6 +201,30 @@ class AssembleTests(unittest.TestCase):
             [{"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}])
         self.assertEqual(usage["prompt_tokens"], 5)
 
+    def test_non_dict_chunks_are_skipped(self):
+        chunks = [["not", "a", "dict"], "nope", 42, None,
+                  {"choices": [{"delta": {"content": "ok"}}]}]
+        message, _usage = model_mod.assemble_message(chunks)
+        self.assertEqual(message["content"], "ok")
+
+    def test_content_list_is_joined_into_text(self):
+        chunks = [{"choices": [{"delta": {"content": ["Hel", "lo"]}}]},
+                  {"choices": [{"delta": {"content": [
+                      {"type": "text", "text": "!"}, {"type": "text", "text": "?"}]}}]}]
+        message, _usage = model_mod.assemble_message(chunks)
+        self.assertEqual(message["content"], "Hello!?")
+
+    def test_non_list_tool_calls_raises_model_error(self):
+        chunks = [{"choices": [{"delta": {"tool_calls": {"index": 0}}}]}]
+        with self.assertRaises(ModelError):
+            model_mod.assemble_message(chunks)
+
+    def test_no_valid_chunks_raises_model_error(self):
+        with self.assertRaises(ModelError):
+            model_mod.assemble_message([])
+        with self.assertRaises(ModelError):
+            model_mod.assemble_message([["garbage"], "garbage"])
+
     def test_on_text_sees_every_delta(self):
         seen = []
         model_mod.assemble_message(
@@ -158,6 +259,93 @@ class StreamTests(unittest.TestCase):
         ])
         completion = client.complete([{"role": "user", "content": "x"}], [])
         self.assertEqual(completion.message["content"], "ok")
+
+
+    def _stream_client(self, lines):
+        client = Model("http://example.invalid", "m", "k", stream=True, max_retries=0)
+        client._open = lambda *_args: FakeResponse(lines)
+        return client
+
+    def test_non_dict_json_chunk_is_skipped_in_stream(self):
+        client = self._stream_client([
+            "data: [1, 2, 3]",
+            'data: "just a string"',
+            'data: {"choices":[{"delta":{"content":"ok"}}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "ok")
+
+    def test_stream_content_list_is_joined_into_text(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"content":[{"type":"text","text":"hi"}]}}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "hi")
+
+    def test_stream_non_list_tool_calls_raises_model_error(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"tool_calls":"nope"}}]}',
+            "data: [DONE]",
+        ])
+        with self.assertRaises(ModelError):
+            client.complete([{"role": "user", "content": "x"}], [])
+
+    def test_garbage_only_stream_raises_retryable_model_error(self):
+        client = self._stream_client([
+            "data: not json at all",
+            "this is not even sse",
+            "data: [DONE]",
+        ])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertTrue(caught.exception.retryable)
+
+    def test_empty_stream_raises_retryable_model_error(self):
+        client = self._stream_client([])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertTrue(caught.exception.retryable)
+
+    def test_done_only_stream_raises_retryable_model_error(self):
+        client = self._stream_client(["data: [DONE]"])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertTrue(caught.exception.retryable)
+
+    def test_truncated_stream_without_done_raises_model_error(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"content":"partial"}}]}',
+        ])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        # Text was already emitted, so retrying would duplicate it.
+        self.assertFalse(caught.exception.retryable)
+
+
+class BlockingTests(unittest.TestCase):
+    def _blocking_client(self, payload):
+        import json as json_module
+        client = Model("http://example.invalid", "m", "k", stream=False, max_retries=0)
+        client._open = lambda *_args: FakeBlockingResponse(
+            json_module.dumps(payload).encode())
+        return client
+
+    def test_blocking_without_message_raises_model_error(self):
+        client = self._blocking_client({"choices": [{"finish_reason": "stop"}]})
+        with self.assertRaises(ModelError):
+            client.complete([{"role": "user", "content": "x"}], [])
+
+    def test_blocking_non_dict_payload_raises_model_error(self):
+        client = self._blocking_client([1, 2, 3])
+        with self.assertRaises(ModelError):
+            client.complete([{"role": "user", "content": "x"}], [])
+
+    def test_blocking_non_dict_choice_raises_model_error(self):
+        client = self._blocking_client({"choices": ["nope"]})
+        with self.assertRaises(ModelError):
+            client.complete([{"role": "user", "content": "x"}], [])
 
 
 class BodyTests(unittest.TestCase):

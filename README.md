@@ -65,7 +65,7 @@ estimated cost: $0.0012
 
 | Module | Lines | What it owns |
 |---|---|---|
-| `__main__.py` | ~200 | flags, the REPL, the one-shot `mh` entry point, `/compact /tokens /session /rules /exit`, wiring |
+| `__main__.py` | ~200 | flags, the REPL, the one-shot `mh` entry point, `/compact /tokens /session /rules /exit /quit`, wiring |
 | `loop.py` | ~260 | the two loops, invariants, parallel dispatch, subagent spawning |
 | `model.py` | ~200 | one POST or one SSE stream, retries, usage |
 | `session.py` | ~110 | the append-only JSONL log, and the replay that reads it |
@@ -127,11 +127,81 @@ on first run.
 {
   "version": 1,
   "rules": [
-    {"tool": "read_file", "arg": "*",      "verb": "allow"},
-    {"tool": "run_bash",  "arg": "ls *",   "verb": "allow"},
-    {"tool": "run_bash",  "arg": "git diff *", "verb": "allow"},
-    {"tool": "write_file","arg": "*.env",  "verb": "deny"},
-    {"tool": "*",         "arg": "*",      "verb": "ask"}
+    {
+      "tool": "read_file",
+      "arg": "*",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "ls *",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "cat *",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "rg *",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "grep *",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "find *",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "head *",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "tail *",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "wc *",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "git status *",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "git diff *",
+      "verb": "allow"
+    },
+    {
+      "tool": "run_bash",
+      "arg": "git log *",
+      "verb": "allow"
+    },
+    {
+      "tool": "write_file",
+      "arg": "*.env",
+      "verb": "deny"
+    },
+    {
+      "tool": "write_file",
+      "arg": "*.pem",
+      "verb": "deny"
+    },
+    {
+      "tool": "*",
+      "arg": "*",
+      "verb": "ask"
+    }
   ]
 }
 ```
@@ -143,6 +213,10 @@ on first run.
 - First match wins, in file order. The default ends with an explicit ask-all
   rule, so the fallback is visible in the file rather than hidden in code.
 - No matching rule denies. A malformed policy refuses to run.
+- `env_allow` is an optional top-level list of extra environment
+  variable names passed to `run_bash` on top of the built-in
+  allowlist; it must be a list of strings or the policy refuses
+  to run.
 - `glob`'s `*` spans `/`, so path rules are coarse on purpose. Containment runs
   *after* the policy: no rule can authorize leaving the workspace.
 
@@ -175,7 +249,7 @@ to avoid, not trust itself.
 ```
 
 Session events are typed: `system`, `user`, `assistant`, `tool`, `compact`,
-`budget`, `rule`. Resume does not restore a snapshot; it replays the log, so a
+`budget`. Resume does not restore a snapshot; it replays the log, so a
 compacted session resumes compacted.
 
 ## Meta commands
@@ -186,7 +260,7 @@ compacted session resumes compacted.
 | `/tokens` | calls, prompt and completion totals, last request size, estimated cost, how close compaction is |
 | `/session` | session id, log path, message count, subagent count |
 | `/rules` | the live rule list, in evaluation order |
-| `/exit` | leave. Ctrl-C during a turn keeps the session |
+| `/exit`, `/quit` | leave. Ctrl-C during a turn keeps the session |
 
 ## Tests
 
@@ -197,13 +271,14 @@ including malformed tool calls, retryable errors and split SSE chunks.
 python3 -m unittest discover -s tests -t . -v
 ```
 
-115 tests cover: verbatim append and tool-call pairing, tool errors as results,
+191 tests cover: verbatim append and tool-call pairing, tool errors as results,
 the step cap, rule precedence, ask-to-deny without a human, always-allow
 persistence, workspace and symlink escapes, edit uniqueness, fold boundaries that
 never split a pair, compaction replay, resume, budget stops, parallel result
 ordering, subagent isolation and depth refusal, MCP discovery through the
 policy, and the one-shot `mh` invocation. `tests/fake_mcp_server.py` is a real
-MCP server over stdio.
+MCP server over stdio. Five more tests in `tests/test_readme.py`
+cover the README itself (196 total).
 
 ## Live smoke checklist
 
