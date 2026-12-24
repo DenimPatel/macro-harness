@@ -294,6 +294,59 @@ def assemble_message(chunks, on_text=None):
     return message, usage
 
 
+# Captured so _open can honour a replaced urllib.request.urlopen
+# (the seam existing callers/tests patch) -- see _open.
+_DEFAULT_URL_OPEN = urllib.request.urlopen
+
+
+class _RedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect policy for model POSTs (issue #55).
+
+    The default handler turns a 301/302/303 POST into a bodyless GET
+    (silently dropping the request body) and copies every header --
+    including ``Authorization`` -- to the redirect target, whatever
+    host that is.  It also refuses 307/308 POSTs outright, which
+    ``_open`` used to surface as a non-retryable ``ModelError``.
+
+    Here: 307/308 replay the method, body and headers; 301/302/303
+    on POST are refused with ``ModelError`` rather than silently
+    downgraded to a GET; ``Authorization`` is stripped when the
+    host changes; and an https -> http downgrade is refused.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old = urllib.parse.urlparse(req.full_url)
+        new = urllib.parse.urlparse(newurl)
+        if old.scheme == "https" and new.scheme == "http":
+            raise ModelError(
+                "refusing https->http redirect to %r" % (newurl,))
+        if new.scheme not in ("http", "https"):
+            raise ModelError(
+                "refusing redirect to non-http(s) url %r" % (newurl,))
+        method = req.get_method()
+        if code in (301, 302, 303) and method == "POST":
+            raise ModelError(
+                "refusing %s redirect of POST to %r" % (code, newurl))
+        if code in (307, 308):
+            data = req.data
+        elif code in (301, 302, 303) and method in ("GET", "HEAD"):
+            data = None
+        else:
+            raise urllib.error.HTTPError(
+                req.full_url, code, msg, headers, fp)
+        cross_host = old.netloc.lower() != new.netloc.lower()
+        newheaders = {
+            k: v for k, v in req.headers.items()
+            if not (cross_host and k.lower() == "authorization")
+            and not (data is None and k.lower() in ("content-length", "content-type"))
+        }
+        new_req = urllib.request.Request(
+            newurl, data=data, headers=newheaders,
+            origin_req_host=req.origin_req_host, unverifiable=True)
+        new_req.method = method if data is not None or code in (307, 308) else "GET"
+        return new_req
+
+
 class Model:
     """An OpenAI-shaped chat-completions client."""
 
@@ -355,9 +408,17 @@ class Model:
 
     def _open(self, messages, tools, stream):
         try:
-            return urllib.request.urlopen(
-                self._request(messages, tools, stream), timeout=self.timeout
-            )
+            request = self._request(messages, tools, stream)
+            # Issue #55: a per-call opener carrying _RedirectHandler
+            # (307/308 replay, no credential leak, no silent GET).
+            # build_opener suppresses its default redirect handler
+            # when given a subclass instance.  If urlopen itself has
+            # been replaced (the seam callers/tests patch), honour
+            # that replacement exactly as the old code did.
+            if urllib.request.urlopen is not _DEFAULT_URL_OPEN:
+                return urllib.request.urlopen(request, timeout=self.timeout)
+            opener = urllib.request.build_opener(_RedirectHandler())
+            return opener.open(request, timeout=self.timeout)
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", "replace")
             retry_after = error.headers.get("Retry-After") if error.headers else None

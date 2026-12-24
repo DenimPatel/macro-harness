@@ -1,11 +1,15 @@
 """Retries and streaming: the two layers that sit inside the model client."""
 
 import io
+import json
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from unittest import mock
+import urllib.request
 
 from macroharness import model as model_mod
 from macroharness.model import Model, ModelError, with_retries
@@ -800,6 +804,154 @@ class Issue50Tests(unittest.TestCase):
         self.assertEqual(client.base_url, "https://api.deepseek.com")
         self.assertEqual(client._request([], [], False).full_url,
                          "https://api.deepseek.com/chat/completions")
+
+
+
+class RedirectTests(unittest.TestCase):
+    """Issue #55: redirect handling in Model._open (local servers)."""
+
+    def _start_server(self, handler):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return server
+
+    def _handler(self, seen, routes):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                seen.append({
+                    "path": self.path,
+                    "method": self.command,
+                    "authorization": self.headers.get("Authorization"),
+                    "content_type": self.headers.get("Content-Type"),
+                    "body": body,
+                })
+                action = routes.get(self.path)
+                if action is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                kind, value = action
+                if kind == "redirect":
+                    code, location = value
+                    self.send_response(code)
+                    self.send_header("Location", location)
+                    self.end_headers()
+                    return
+                payload = json.dumps(value).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        return Handler
+
+    def _ok_payload(self):
+        return {"choices": [{"message": {"role": "assistant",
+                                          "content": "hi"},
+                              "finish_reason": "stop"}],
+                "usage": {}}
+
+    def _client(self, base_url):
+        return Model(base_url, "m", "SECRET", stream=False, max_retries=0)
+
+    def _complete(self, client):
+        return client.complete([{"role": "user", "content": "x"}], [])
+
+    def test_307_same_host_replays_post_body_and_headers(self):
+        seen = []
+        server = self._start_server(self._handler(seen, {
+            "/chat/completions": ("redirect", (307, "/target")),
+            "/target": ("ok", self._ok_payload()),
+        }))
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        completion = self._complete(self._client(base))
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual([r["path"] for r in seen],
+                         ["/chat/completions", "/target"])
+        self.assertEqual(seen[1]["method"], "POST")
+        self.assertEqual(seen[1]["body"], seen[0]["body"])
+        self.assertIn(b'"content": "x"', seen[1]["body"])
+        self.assertEqual(seen[1]["authorization"], "Bearer SECRET")
+        self.assertEqual(seen[1]["content_type"], "application/json")
+
+    def test_308_same_host_replays_post_body_and_headers(self):
+        seen = []
+        server = self._start_server(self._handler(seen, {
+            "/chat/completions": ("redirect", (308, "/target")),
+            "/target": ("ok", self._ok_payload()),
+        }))
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        completion = self._complete(self._client(base))
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual(seen[1]["method"], "POST")
+        self.assertEqual(seen[1]["body"], seen[0]["body"])
+        self.assertEqual(seen[1]["authorization"], "Bearer SECRET")
+
+    def test_307_cross_host_strips_authorization(self):
+        target_seen = []
+        target = self._start_server(self._handler(target_seen, {
+            "/target": ("ok", self._ok_payload()),
+        }))
+        target_url = "http://127.0.0.1:%d/target" % target.server_address[1]
+        seen = []
+        server = self._start_server(self._handler(seen, {
+            "/chat/completions": ("redirect", (307, target_url)),
+        }))
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        completion = self._complete(self._client(base))
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual(len(target_seen), 1)
+        self.assertIsNone(target_seen[0]["authorization"])
+        self.assertEqual(target_seen[0]["method"], "POST")
+        self.assertEqual(target_seen[0]["body"], seen[0]["body"])
+
+    def test_301_302_303_post_redirects_raise_model_error(self):
+        for code in (301, 302, 303):
+            with self.subTest(code=code):
+                seen = []
+                server = self._start_server(self._handler(seen, {
+                    "/chat/completions": ("redirect", (code, "/target")),
+                    "/target": ("ok", self._ok_payload()),
+                }))
+                base = "http://127.0.0.1:%d" % server.server_address[1]
+                with self.assertRaises(ModelError) as caught:
+                    self._complete(self._client(base))
+                self.assertIn(str(code), str(caught.exception))
+                # No silent bodyless GET reached the target.
+                self.assertEqual([r["path"] for r in seen],
+                                 ["/chat/completions"])
+
+    def test_https_to_http_downgrade_refused_with_model_error(self):
+        handler = model_mod._RedirectHandler()
+        req = urllib.request.Request(
+            "https://api.example.com/chat/completions",
+            data=b"{}", headers={"Authorization": "Bearer SECRET"})
+        with self.assertRaises(ModelError):
+            handler.redirect_request(
+                req, io.BytesIO(b""), 307, "Temporary Redirect", {},
+                "http://api.example.com/chat/completions")
+
+    def test_direct_non_redirect_request_unchanged(self):
+        seen = []
+        server = self._start_server(self._handler(seen, {
+            "/chat/completions": ("ok", self._ok_payload()),
+        }))
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        completion = self._complete(self._client(base))
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]["method"], "POST")
+        self.assertEqual(seen[0]["authorization"], "Bearer SECRET")
+        self.assertIn(b'"content": "x"', seen[0]["body"])
 
 
 

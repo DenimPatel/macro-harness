@@ -67,9 +67,9 @@ estimated cost: $0.0012
 |---|---|---|
 | `__main__.py` | ~267 | flags, the REPL, the one-shot `mh` entry point, `/compact /tokens /session /rules /exit /quit`, wiring |
 | `loop.py` | ~422 | the two loops, invariants, parallel dispatch, subagent spawning |
-| `model.py` | ~487 | one POST or one SSE stream, retries, usage |
+| `model.py` | ~548 | one POST or one SSE stream, retries, usage |
 | `session.py` | ~228 | the append-only JSONL log, and the replay that reads it |
-| `context.py` | ~250 | token accounting, cost, `fold_boundary`, compaction |
+| `context.py` | ~299 | token accounting, cost, `fold_boundary`, compaction |
 | `tools.py` | ~467 | the registry, read/write/edit/bash, truncation, containment |
 | `permissions.py` | ~506 | policy file, rule matching, the three-way prompt, rule derivation |
 | `subagents.py` | ~58 | the `task` tool |
@@ -271,14 +271,14 @@ including malformed tool calls, retryable errors and split SSE chunks.
 python3 -m unittest discover -s tests -t . -v
 ```
 
-359 tests cover: verbatim append and tool-call pairing, tool errors as results,
+368 tests cover: verbatim append and tool-call pairing, tool errors as results,
 the step cap, rule precedence, ask-to-deny without a human, always-allow
 persistence, workspace and symlink escapes, edit uniqueness, fold boundaries that
 never split a pair, compaction replay, resume, budget stops, parallel result
 ordering, subagent isolation and depth refusal, MCP discovery through the
 policy, and the one-shot `mh` invocation. `tests/fake_mcp_server.py` is a real
 MCP server over stdio. 8 more tests in `tests/test_readme.py`
-cover the README itself (367 total).
+cover the README itself (376 total).
 
 ## Live smoke checklist
 

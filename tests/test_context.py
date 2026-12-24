@@ -1,5 +1,7 @@
 """Accounting, fold boundaries, and compaction replay."""
 
+import json
+import time
 import unittest
 
 from macroharness import context, session as session_mod
@@ -100,6 +102,84 @@ class EstimateTests(unittest.TestCase):
                     context.estimate_tokens(
                         [{"role": "assistant", "content": "hi",
                           "tool_calls": calls}]), int)
+
+    def _old_estimate(self, messages):
+        # The pre-#58 formula: json.dumps every tool call on every call.
+        characters = 0
+        for message in messages or []:
+            if not isinstance(message, dict):
+                characters += len(str(message))
+                continue
+            characters += len(context._content_text(message.get("content")))
+            calls = message.get("tool_calls")
+            if calls:
+                if isinstance(calls, (list, tuple)):
+                    for call in calls:
+                        characters += len(json.dumps(call, default=str))
+                else:
+                    characters += len(json.dumps(calls, default=str))
+        return (characters + context.CHARS_PER_TOKEN - 1) // context.CHARS_PER_TOKEN
+
+    def test_estimate_matches_the_json_dumps_formula(self):
+        # Issue #58: the cached estimate must be the same number as before.
+        cases = [
+            [{"role": "user", "content": "hi"}],
+            [{"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "run_bash",
+                              "arguments": '{"command": "ls"}'}}]}],
+            [{"role": "assistant", "tool_calls": [
+                {"id": "c2", "type": "function",
+                 "function": {"name": "x", "arguments": {"a": 1}}}]}],
+            [{"role": "assistant", "tool_calls": [
+                {"id": "c3", "type": "function",
+                 "function": {"name": "x", "arguments": "\u00e9" * 50}}]}],
+            [{"role": "assistant", "tool_calls": [
+                {"id": "c4", "type": "function",
+                 "function": {"name": "x", "arguments": "a\nb\t\"c\\d"}}]}],
+            [{"role": "assistant", "tool_calls": "notalist"}],
+            [{"role": "assistant", "tool_calls": [
+                {"id": "c5", "type": "function",
+                 "function": {"name": "x", "arguments": "a" * 8000}}]}],
+        ]
+        for messages in cases:
+            with self.subTest(messages=messages):
+                self.assertEqual(context.estimate_tokens(messages),
+                                 self._old_estimate(messages))
+
+    def test_estimate_recounts_after_a_call_is_mutated(self):
+        # Issue #58: the cache must not return a stale count after a change.
+        messages = [{"role": "assistant", "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "x", "arguments": "a" * 10}}]}]
+        context.estimate_tokens(messages)
+        call = messages[0]["tool_calls"][0]
+        call["id"] = "2" * 500
+        self.assertEqual(context.estimate_tokens(messages),
+                         self._old_estimate(messages))
+        call["type"] = "function" * 100
+        self.assertEqual(context.estimate_tokens(messages),
+                         self._old_estimate(messages))
+        call["function"]["name"] = "y" * 100
+        self.assertEqual(context.estimate_tokens(messages),
+                         self._old_estimate(messages))
+        call["function"]["arguments"] = "b" * 20000
+        self.assertEqual(context.estimate_tokens(messages),
+                         self._old_estimate(messages))
+
+    def test_estimate_is_fast_for_many_large_tool_calls(self):
+        # Issue #58: a repeated estimate (the per-step case) must not
+        # re-serialise every tool call.
+        messages = [{"role": "assistant", "content": "x", "tool_calls": [
+            {"id": "c%d" % i, "type": "function",
+             "function": {"name": "run_bash",
+                          "arguments": '{"command": "echo %s"}' % ("y" * 8000)}}]}
+            for i in range(500)]
+        context.estimate_tokens(messages)  # warm the cache
+        started = time.perf_counter()
+        context.estimate_tokens(messages)
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.005)
 
 
 class RenderTests(unittest.TestCase):
