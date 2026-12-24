@@ -346,6 +346,11 @@ class _RedirectHandler(urllib.request.HTTPRedirectHandler):
         new_req.method = method if data is not None or code in (307, 308) else "GET"
         return new_req
 
+    # Python 3.8-3.10 have no http_error_308 on HTTPRedirectHandler (added in
+    # 3.11), so a 308 fell through to http_error_default and became an
+    # HTTPError. Route it through the same handler as the other redirects.
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+
 
 class Model:
     """An OpenAI-shaped chat-completions client."""

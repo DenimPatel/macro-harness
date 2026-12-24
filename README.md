@@ -67,7 +67,7 @@ estimated cost: $0.0012
 |---|---|---|
 | `__main__.py` | ~267 | flags, the REPL, the one-shot `mh` entry point, `/compact /tokens /session /rules /exit /quit`, wiring |
 | `loop.py` | ~422 | the two loops, invariants, parallel dispatch, subagent spawning |
-| `model.py` | ~548 | one POST or one SSE stream, retries, usage |
+| `model.py` | ~553 | one POST or one SSE stream, retries, usage |
 | `session.py` | ~228 | the append-only JSONL log, and the replay that reads it |
 | `context.py` | ~299 | token accounting, cost, `fold_boundary`, compaction |
 | `tools.py` | ~467 | the registry, read/write/edit/bash, truncation, containment |
