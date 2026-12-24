@@ -188,6 +188,91 @@ class ShellMetacharacterTests(unittest.TestCase):
             rule, "run_bash", "ls; id"))
 
 
+class ExecWriteFlagAndAbsolutePathTests(unittest.TestCase):
+    """Issue #26: default-allow bash must not allow exec/write flags
+    or absolute/home paths; plain relative commands still allow."""
+
+    def test_find_exec_flag_is_not_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["find . -exec id +", "find . -execdir id +",
+                        "find src -exec cat {} +"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertNotEqual(verb, ALLOW)
+
+    def test_rg_pre_flag_is_not_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["rg --pre id .", "rg --pre=id ."]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertNotEqual(verb, ALLOW)
+
+    def test_git_output_flag_is_not_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["git log --output=/tmp/x", "git log --output /tmp/x",
+                        "git diff --output=/tmp/x"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertNotEqual(verb, ALLOW)
+
+    def test_absolute_and_home_paths_are_not_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["cat ~/.ssh/id_rsa", "ls /etc", "cat /etc/passwd",
+                        "ls -la /etc", "cat ~user/secret", "grep x ~/notes.txt"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertNotEqual(verb, ALLOW)
+
+    def test_plain_relative_commands_still_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["ls -la", "cat src/main.py", "git status",
+                        "git status --short", "rg pattern src/",
+                        "find . -name '*.py'"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertEqual(verb, ALLOW)
+
+    def test_allow_glob_falls_through_to_ask_for_exec_flags_and_abs_paths(self):
+        rules = [
+            {"tool": "run_bash", "arg": "find *", "verb": ALLOW},
+            {"tool": "run_bash", "arg": "ls *", "verb": ALLOW},
+            {"tool": "run_bash", "arg": "cat *", "verb": ALLOW},
+            {"tool": "*", "arg": "*", "verb": ASK},
+        ]
+        _policy, permissions_ = console(rules)
+        for command in ["find . -exec id +", "find . -execdir id +",
+                        "ls /etc", "cat ~/.ssh/id_rsa"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertEqual(verb, ASK)
+        # rule_matches itself reflects the guard for allow globs.
+        self.assertFalse(permissions.rule_matches(
+            {"tool": "run_bash", "arg": "find *", "verb": ALLOW},
+            "run_bash", "find . -exec id +"))
+        self.assertFalse(permissions.rule_matches(
+            {"tool": "run_bash", "arg": "ls *", "verb": ALLOW},
+            "run_bash", "ls /etc"))
+        self.assertTrue(permissions.rule_matches(
+            {"tool": "run_bash", "arg": "ls *", "verb": ALLOW},
+            "run_bash", "ls -la"))
+
+    def test_derive_rule_keeps_exec_flag_and_abs_path_commands_exact(self):
+        for command in ["find . -exec id +", "rg --pre id .",
+                        "git log --output=/tmp/x", "ls /etc",
+                        "cat ~/.ssh/id_rsa"]:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    permissions.derive_rule(
+                        "run_bash", {"command": command}),
+                    {"tool": "run_bash", "arg": command, "verb": ALLOW})
+
+
 class DerivationTests(unittest.TestCase):
     def test_bash_rule_widens_to_the_first_token(self):
         self.assertEqual(

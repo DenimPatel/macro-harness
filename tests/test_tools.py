@@ -3,7 +3,9 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 from macroharness import tools
 
@@ -88,6 +90,107 @@ class ToolTests(unittest.TestCase):
         self.assertIn("ok", result)
         self.assertIn("err", result)
         self.assertIn("\ufffd", result)
+
+
+    def test_bash_large_output_is_capped_per_stream(self):
+        command = (
+            "%s -c \"import sys; "
+            "sys.stdout.write('A' * 2000000 + 'B' * 3000000); "
+            "sys.stderr.write('E' * 2000000)\"" % sys.executable
+        )
+        result = self.call("run_bash", command=command)
+        self.assertIn("exit 0", result)
+        # At most ~1 MiB kept per stream (plus markers), not the full 7 MB.
+        self.assertLess(len(result), 2_200_000)
+        self.assertGreaterEqual(result.count("bytes truncated"), 2)
+        self.assertIn("A", result)
+        self.assertIn("B", result)  # tail of stdout is preserved
+
+    def test_read_file_without_limit_is_byte_capped(self):
+        with open(os.path.join(self.root, "big.txt"), "w") as handle:
+            handle.write(("x" * 99 + "\n") * 30000)  # ~3 MB
+        result = self.call("read_file", path="big.txt")
+        self.assertLessEqual(len(result), 1_048_576 + 200)
+        self.assertIn("bytes truncated", result)
+        self.assertTrue(result.startswith("x"))
+
+    def test_read_file_limit_is_byte_capped(self):
+        with open(os.path.join(self.root, "big.txt"), "w") as handle:
+            handle.write(("y" * 99 + "\n") * 30000)  # ~3 MB
+        result = self.call("read_file", path="big.txt", limit=1000000)
+        self.assertLessEqual(len(result), 1_048_576 + 200)
+        self.assertIn("bytes truncated", result)
+
+    def test_read_file_limit_stops_reading_early(self):
+        with open(os.path.join(self.root, "many.txt"), "w") as handle:
+            handle.write("".join("line%d\n" % i for i in range(10000)))
+        real_open = open
+        counter = {"lines": 0}
+
+        class CountingReader:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._wrapped.__exit__(*exc)
+
+            def __iter__(self):
+                for line in self._wrapped:
+                    counter["lines"] += 1
+                    yield line
+
+            def readline(self, *args):
+                line = self._wrapped.readline(*args)
+                if line:
+                    counter["lines"] += 1
+                return line
+
+            def readlines(self, *args):
+                lines = self._wrapped.readlines(*args)
+                counter["lines"] += len(lines)
+                return lines
+
+            def read(self, *args):
+                data = self._wrapped.read(*args)
+                counter["lines"] += data.count("\n")
+                return data
+
+        def counting_open(*args, **kwargs):
+            return CountingReader(real_open(*args, **kwargs))
+
+        with mock.patch("builtins.open", counting_open):
+            result = self.call("read_file", path="many.txt", offset=10, limit=2)
+        self.assertEqual(result, "line10\nline11\n")
+        self.assertLessEqual(counter["lines"], 20)
+
+
+    @unittest.skipIf(os.name == "nt", "background shell job syntax is POSIX-only")
+    def test_bash_background_child_holding_pipe_times_out(self):
+        # Regression: leader exits at once but a background child inherits
+        # stdout/stderr and holds the pipes open. The overall wait must
+        # still be bounded by the timeout (as communicate(timeout=...) was),
+        # the process group must be killed, and the timeout error returned.
+        containment = tools.Containment(self.root, timeout=1)
+        registry = tools.default_registry(containment)
+        started = time.monotonic()
+        result = registry.get("run_bash").func(
+            command="(sleep 5) & echo $! > bg.pid; echo done")
+        elapsed = time.monotonic() - started
+        self.assertIn("timed out", result)
+        self.assertLess(elapsed, 3.0)
+        with open(os.path.join(self.root, "bg.pid")) as handle:
+            child_pid = int(handle.read().strip())
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("background child %d survived the timeout kill" % child_pid)
 
     def test_bash_timeout_kills_the_process(self):
         containment = tools.Containment(self.root, timeout=1)

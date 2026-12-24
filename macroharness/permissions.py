@@ -20,6 +20,16 @@ VERBS = (ALLOW, ASK, DENY)
 FILE_TOOLS = ("read_file", "write_file", "edit_file")
 SHELL_METACHARACTERS = (";", "&", "|", ">", "<", "`", "$(", "$", "\n", "\r")
 
+# Issue #26: documented denylist of exec/write flags. These turn an
+# otherwise read-only-looking command into execution or file writing
+# (``find . -exec id +``, ``rg --pre id .``, ``git log --output=/tmp/x``).
+# An allow glob for run_bash must not match a command carrying one of
+# these flags; such a command falls through to ask/deny instead. This is
+# defense-in-depth, not a sandbox: it is a denylist, so novel flags or
+# spellings can still slip past, and containment in tools.py is the
+# actual boundary.
+EXEC_WRITE_FLAGS = ("-exec", "-execdir", "--pre", "--output")
+
 DEFAULT_RULES = [
     {"tool": "read_file", "arg": "*", "verb": ALLOW},
     {"tool": "run_bash", "arg": "ls *", "verb": ALLOW},
@@ -190,6 +200,44 @@ def _has_shell_metacharacters(command):
     return any(token in command for token in SHELL_METACHARACTERS)
 
 
+def _has_exec_write_flag(command):
+    """True if any token is a denylisted exec/write flag (issue #26).
+
+    Handles both the bare form (``--output /tmp/x``, ``-exec id``) and
+    the ``--flag=value`` form (``--output=/tmp/x``, ``--pre=id``).
+    """
+    for token in command.split():
+        stripped = token.strip("\"'")
+        for flag in EXEC_WRITE_FLAGS:
+            if stripped == flag or stripped.startswith(flag + "="):
+                return True
+    return False
+
+
+def _has_absolute_or_home_argument(command):
+    """True if any token (command or argument) starts with / or ~.
+
+    Also catches ``--flag=/abs`` / ``--flag=~/x`` spellings. Issue #26:
+    an allow glob for run_bash must not match ``ls /etc`` or
+    ``cat ~/.ssh/id_rsa`` -- those fall through to ask/deny.
+    """
+    for token in command.split():
+        stripped = token.lstrip("\"'")
+        value = stripped
+        if stripped.startswith("-") and "=" in stripped:
+            value = stripped.split("=", 1)[1].lstrip("\"'")
+        if value.startswith("/") or value.startswith("~"):
+            return True
+    return False
+
+
+def _blocked_for_allow_glob(command):
+    """Commands an allow glob must not swallow (issues #10 and #26)."""
+    return (_has_shell_metacharacters(command)
+            or _has_exec_write_flag(command)
+            or _has_absolute_or_home_argument(command))
+
+
 def rule_matches(rule, tool, argument):
     if not fnmatch.fnmatchcase(tool, rule["tool"]):
         return False
@@ -203,9 +251,12 @@ def rule_matches(rule, tool, argument):
     # a heredoc, ``$VAR`` ...). Such a command falls through to the next
     # rule (typically ask-all) instead of being silently allowed. Ask and
     # deny globs are unaffected, so they still catch these commands.
+    # Issue #26: the same guard covers the EXEC_WRITE_FLAGS denylist
+    # (``-exec``/``-execdir``/``--pre``/``--output``) and arguments
+    # starting with ``/`` or ``~`` (``ls /etc``, ``cat ~/.ssh/id_rsa``).
     if (tool == "run_bash" and rule.get("verb") == ALLOW
             and any(char in pattern for char in "*?[")
-            and _has_shell_metacharacters(argument)):
+            and _blocked_for_allow_glob(argument)):
         return False
     if fnmatch.fnmatchcase(argument, pattern):
         return True
@@ -223,7 +274,7 @@ def derive_rule(tool, arguments):
     """
     if tool == "run_bash":
         command = str(arguments.get("command") or "").strip()
-        if (not command or _has_shell_metacharacters(command)
+        if (not command or _blocked_for_allow_glob(command)
                 or " " not in command):
             pattern = command
         else:

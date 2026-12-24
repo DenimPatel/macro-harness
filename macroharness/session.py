@@ -67,9 +67,31 @@ class Session:
     @classmethod
     def create(cls, sessions_dir, label=""):
         os.makedirs(sessions_dir, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
         suffix = slugify(label) or "session"
-        return cls(os.path.join(sessions_dir, "%s-%s.jsonl" % (stamp, suffix)))
+        now = time.time()
+        seconds = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+        microsecond = int(round((now - int(now)) * 1000000)) % 1000000
+        # The historical stamp had one-second resolution, so two creates in
+        # the same second with the same label named the same file and merged
+        # their logs. Add a fixed-width fractional part (still sortable, so
+        # resume("latest") by name still picks the newest log) and claim the
+        # name exclusively ("x"); on collision bump the fraction by one
+        # microsecond and retry. The slug stays last, as before.
+        attempt = 0
+        while True:
+            carry, fraction = divmod(microsecond + attempt, 1000000)
+            if carry:
+                seconds = time.strftime("%Y%m%d-%H%M%S",
+                                        time.localtime(now + carry))
+            stamp = "%s.%06d" % (seconds, fraction)
+            path = os.path.join(sessions_dir, "%s-%s.jsonl" % (stamp, suffix))
+            try:
+                with open(path, "x", encoding="utf-8"):
+                    pass
+            except FileExistsError:
+                attempt += 1
+                continue
+            return cls(path)
 
     @classmethod
     def at(cls, sessions_dir, name):

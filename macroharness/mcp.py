@@ -225,16 +225,33 @@ class McpServer:
 
 
 def _as_tool(server, spec):
-    name = "%s__%s" % (server.name, spec.get("name", "unknown"))
-    read_only = bool((spec.get("annotations") or {}).get("readOnlyHint"))
+    # Issue #37: a malformed tool spec must not crash load_servers (which
+    # used to leak the started server process). Raise ValueError here;
+    # the caller skips the tool and carries on with the rest.
+    if not isinstance(spec, dict):
+        raise ValueError("tool spec must be an object, got %r" % (spec,))
+    tool_name = spec.get("name")
+    if not isinstance(tool_name, str) or not tool_name:
+        raise ValueError("tool spec has no valid 'name': %r" % (spec,))
+    name = "%s__%s" % (server.name, tool_name)
+    annotations = spec.get("annotations")
+    if not isinstance(annotations, dict):
+        annotations = {}
+    read_only = bool(annotations.get("readOnlyHint"))
+    description = spec.get("description")
+    if not isinstance(description, str):
+        description = ""
+    parameters = spec.get("inputSchema")
+    if not isinstance(parameters, dict):
+        parameters = {"type": "object", "properties": {}}
 
     def call(**arguments):
-        return server.call(spec.get("name"), arguments)
+        return server.call(tool_name, arguments)
 
     return Tool(
         name,
-        (spec.get("description") or "")[:DESCRIPTION_LIMIT],
-        spec.get("inputSchema") or {"type": "object", "properties": {}},
+        description[:DESCRIPTION_LIMIT],
+        parameters,
         call,
         read_only=read_only,
     )
@@ -272,8 +289,32 @@ def load_servers(registry, config, root, out=print, attempts=2):
                     out("mcp: %s unavailable: %s" % (name, error))
         if tools is None:
             continue
-        for spec_tool in tools:
-            registry.register(_as_tool(server, spec_tool))
+        # Issue #37: registration is fail-soft per tool. A malformed spec
+        # is skipped (the server stays up for its valid tools), and a
+        # namespaced name collision keeps the first tool registered
+        # instead of silently overwriting it (tools.Registry.register
+        # overwrites by design, so the check lives here).
+        registered = 0
+        try:
+            for spec_tool in tools:
+                try:
+                    tool = _as_tool(server, spec_tool)
+                except Exception as error:
+                    out("mcp: %s unavailable: skipping malformed tool %r: %s"
+                        % (name, spec_tool, error))
+                    continue
+                if registry.get(tool.name) is not None:
+                    out("mcp: %s: tool name collision: %s already "
+                        "registered; skipping %s from %s"
+                        % (name, tool.name, tool.name, name))
+                    continue
+                registry.register(tool)
+                registered += 1
+        except Exception as error:
+            # Never leak a started server on an unexpected failure.
+            server.close()
+            out("mcp: %s unavailable: %s" % (name, error))
+            continue
         opened.append(server)
-        out("mcp: %s -> %d tool(s)" % (name, len(tools)))
+        out("mcp: %s -> %d tool(s)" % (name, registered))
     return opened

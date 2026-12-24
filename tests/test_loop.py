@@ -65,6 +65,68 @@ class LoopTests(unittest.TestCase):
         harness.run_user_turn("call with garbage")
         self.assertIn("invalid JSON", harness.messages[3]["content"])
 
+    def test_malformed_tool_call_string_entry_is_a_tool_result(self):
+        # Issue #28: a non-dict entry must not crash after the assistant
+        # message is logged; it gets one paired error result and the
+        # turn continues.
+        replies = [
+            assistant(tool_calls=["oops"]),
+            assistant("ok"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies)
+        reply = harness.run_user_turn("call with garbage")
+        self.assertEqual(reply, "ok")
+        self.assertEqual([m["role"] for m in harness.messages],
+                         ["system", "user", "assistant", "tool", "assistant"])
+        self.assertEqual(harness.messages[3]["tool_call_id"], "")
+        self.assertIn("error", harness.messages[3]["content"])
+        self.assertIn("malformed", harness.messages[3]["content"])
+
+    def test_malformed_tool_call_none_entry_is_a_tool_result(self):
+        replies = [
+            assistant(tool_calls=[None]),
+            assistant("ok"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies)
+        reply = harness.run_user_turn("call with garbage")
+        self.assertEqual(reply, "ok")
+        self.assertEqual([m["role"] for m in harness.messages],
+                         ["system", "user", "assistant", "tool", "assistant"])
+        self.assertEqual(harness.messages[3]["tool_call_id"], "")
+        self.assertIn("error", harness.messages[3]["content"])
+        self.assertIn("malformed", harness.messages[3]["content"])
+
+    def test_malformed_tool_call_function_string_is_a_tool_result(self):
+        replies = [
+            assistant(tool_calls=[{"function": "oops"}]),
+            assistant("ok"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies)
+        reply = harness.run_user_turn("call with garbage")
+        self.assertEqual(reply, "ok")
+        self.assertEqual([m["role"] for m in harness.messages],
+                         ["system", "user", "assistant", "tool", "assistant"])
+        self.assertEqual(harness.messages[3]["tool_call_id"], "")
+        self.assertIn("error", harness.messages[3]["content"])
+        self.assertIn("malformed", harness.messages[3]["content"])
+
+    def test_malformed_tool_calls_replay_to_the_same_messages(self):
+        # Issue #28 criterion 2: the paired error result is logged, so
+        # replaying the session rebuilds exactly the live message list
+        # (no dangling assistant tool_calls).
+        replies = [
+            assistant(tool_calls=["oops", None, {"function": "oops"}]),
+            assistant("ok"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies)
+        reply = harness.run_user_turn("call with garbage")
+        self.assertEqual(reply, "ok")
+        tool_results = [m for m in harness.messages if m["role"] == "tool"]
+        self.assertEqual(len(tool_results), 3)
+        for result in tool_results:
+            self.assertIn("error", result["content"])
+        self.assertEqual(harness.session.messages(), harness.messages)
+
     def test_bad_argument_names_are_a_tool_result(self):
         replies = [
             assistant(tool_calls=[call("read_file", {"nope": 1})]),

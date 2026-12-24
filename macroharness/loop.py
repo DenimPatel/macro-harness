@@ -136,12 +136,47 @@ class Harness:
     def _run_tool_calls(self, calls):
         # Authorize everything first, serially and in order: a prompt is a
         # conversation with a human, and humans do not run four at a time.
+        # A malformed entry is a tool result, not a crash: the assistant
+        # message is already logged verbatim, so every entry still needs
+        # exactly one paired result or the pair dangles (issue #28).
+        if not isinstance(calls, list):
+            calls = [calls]
         plans = []
         for call in calls:
-            function = call.get("function") or {}
-            name = function.get("name") or ""
-            arguments, error = decode_args(function.get("arguments"))
-            plans.append({"call": call, "name": name, "arguments": arguments,
+            name = ""
+            arguments = None
+            error = None
+            call_id = ""
+            if not isinstance(call, dict):
+                error = "malformed tool_call: %r" % (call,)
+            else:
+                raw_id = call.get("id")
+                call_id = raw_id if isinstance(raw_id, str) else ""
+                function = call.get("function")
+                if function is None:
+                    function = {}
+                if not isinstance(function, dict):
+                    error = "malformed tool_call function: %r" % (function,)
+                else:
+                    raw_name = function.get("name")
+                    if raw_name is None:
+                        name = ""
+                    elif isinstance(raw_name, str):
+                        name = raw_name
+                    else:
+                        error = "malformed tool_call name: %r" % (raw_name,)
+                    raw_arguments = function.get("arguments")
+                    if isinstance(raw_arguments, dict):
+                        arguments = raw_arguments
+                    elif raw_arguments is None or isinstance(raw_arguments, str):
+                        arguments, decode_error = decode_args(raw_arguments)
+                        if error is None:
+                            error = decode_error
+                    elif error is None:
+                        error = ("malformed tool_call arguments: %r"
+                                 % (raw_arguments,))
+            plans.append({"call": call, "call_id": call_id, "name": name,
+                          "arguments": arguments,
                           "error": error, "tool": self.registry.get(name),
                           "decision": None, "result": None, "ms": None,
                           "done": False})
@@ -199,7 +234,7 @@ class Harness:
         # Invariant 2: exactly one result per call, appended in call order.
         for plan in plans:
             content = truncate(str(plan["result"]))
-            call_id = plan["call"].get("id") or ""
+            call_id = plan["call_id"]
             self.messages.append({"role": "tool", "tool_call_id": call_id,
                                   "content": content})
             self.session.append({

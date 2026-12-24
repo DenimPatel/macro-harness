@@ -45,11 +45,24 @@ def respond(message):
                 result = {"tools": [_tool("t2")]}
             else:
                 result = {"tools": [_tool("t1")], "nextCursor": "page2"}
+        elif MODE == "badtools":
+            # Issue #37: a non-dict entry before a valid tool.
+            result = {"tools": ["not-a-dict", _tool("ok")]}
+        elif MODE == "weirdtools":
+            result = {"tools": [
+                {"name": "ok2", "description": 123, "annotations": "nope",
+                 "inputSchema": "nope"},
+                {"description": "no name"}, 42, None]}
+        elif MODE == "first":
+            result = {"tools": [_tool("b__c")]}
+        elif MODE == "second":
+            result = {"tools": [_tool("c")]}
         else:
             result = {"tools": TOOLS}
     elif method == "tools/call":
         arguments = (message.get("params") or {}).get("arguments") or {}
-        result = {"content": [{"type": "text", "text": "echo: %s" % arguments.get("text", "")}]}
+        prefix = {"first": "from-first", "second": "from-second"}.get(MODE, "echo")
+        result = {"content": [{"type": "text", "text": "%s: %s" % (prefix, arguments.get("text", ""))}]}
     else:
         return {"jsonrpc": "2.0", "id": message.get("id"),
                 "error": {"code": -32601, "message": "no such method"}}

@@ -275,7 +275,12 @@ class Model:
         if not isinstance(first, dict) or not isinstance(first.get("message"), dict):
             raise ModelError(
                 "model returned no message: %s" % json.dumps(payload)[:400])
-        return Completion(first["message"], payload.get("usage"))
+        # Normalise content exactly like the streaming path does, so a
+        # list of parts becomes text and a malformed scalar (e.g. int)
+        # raises ModelError here instead of a TypeError in the loop.
+        message = dict(first["message"])
+        message["content"] = _delta_text(message.get("content"))
+        return Completion(message, payload.get("usage"))
 
     def _stream(self, messages, tools, on_text):
         message = {"role": "assistant", "content": ""}

@@ -156,6 +156,60 @@ class McpTests(unittest.TestCase):
         self.assertEqual([t["name"] for t in tools], ["echo"])
         self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
 
+    def test_malformed_tool_spec_is_skipped_and_valid_tool_registers(self):
+        # Issue #37 criterion 1: ["not-a-dict", {ok}] registers ok,
+        # prints an unavailable/skip line, raises nothing, leaks no child.
+        registry = Registry()
+        lines = []
+        config = {"servers": {"srv": fake_server_config("badtools")}}
+        opened = mcp_mod.load_servers(registry, config, self.root,
+                                      out=lines.append)
+        self.addCleanup(lambda: [s.close() for s in opened])
+        self.assertIsNotNone(registry.get("srv__ok"))
+        self.assertTrue(
+            any(line.startswith("mcp:") and "srv" in line
+                and ("unavailable" in line or "skip" in line)
+                for line in lines), lines)
+        self.assertEqual(len(opened), 1)
+        for server in opened:
+            server.close()
+            self.assertIsNotNone(server.process)
+            self.assertIsNotNone(server.process.poll())
+
+    def test_malformed_dict_tool_specs_are_skipped(self):
+        # Issue #37: dicts with a missing/invalid name (or non-dict
+        # entries) are skipped; a named tool with malformed optional
+        # fields still registers with defaults.
+        registry = Registry()
+        lines = []
+        config = {"servers": {"srv": fake_server_config("weirdtools")}}
+        opened = mcp_mod.load_servers(registry, config, self.root,
+                                      out=lines.append)
+        self.addCleanup(lambda: [s.close() for s in opened])
+        self.assertIsNotNone(registry.get("srv__ok2"))
+        self.assertIsNone(registry.get("srv__unknown"))
+        self.assertTrue(
+            any("skip" in line for line in lines), lines)
+
+    def test_namespaced_name_collision_keeps_first_tool(self):
+        # Issue #37 criterion 2: server "a" tool "b__c" and server
+        # "a__b" tool "c" both namespace to "a__b__c"; first wins.
+        registry = Registry()
+        lines = []
+        config = {"servers": {
+            "a": fake_server_config("first"),
+            "a__b": fake_server_config("second"),
+        }}
+        opened = mcp_mod.load_servers(registry, config, self.root,
+                                      out=lines.append)
+        self.addCleanup(lambda: [s.close() for s in opened])
+        tool = registry.get("a__b__c")
+        self.assertIsNotNone(tool)
+        self.assertEqual(tool.func(text="hi"), "from-first: hi")
+        self.assertTrue(
+            any(line.startswith("mcp:") and "collision" in line
+                and "a__b__c" in line for line in lines), lines)
+
     def test_no_leaked_process_after_close(self):
         server = McpServer("flood", fake_server_config("flood"), self.root, timeout=5)
         server.start()

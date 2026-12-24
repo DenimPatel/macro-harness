@@ -347,6 +347,45 @@ class BlockingTests(unittest.TestCase):
         with self.assertRaises(ModelError):
             client.complete([{"role": "user", "content": "x"}], [])
 
+    def test_blocking_list_content_is_joined_into_text(self):
+        # Issue #23: the blocking path must normalise list content the
+        # same way _delta_text does, or the loop crashes concatenating.
+        client = self._blocking_client(
+            {"choices": [{"message": {"role": "assistant",
+                                      "content": ["Hel", "lo"]}}]})
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "Hello")
+
+    def test_blocking_dict_part_content_is_joined_into_text(self):
+        client = self._blocking_client(
+            {"choices": [{"message": {"role": "assistant", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "text", "text": "!"}]}}]})
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "hi!")
+
+    def test_blocking_int_content_raises_model_error_not_type_error(self):
+        # Issue #23: content=123 must surface as ModelError (which the
+        # REPL/one-shot paths already handle), never a bare TypeError.
+        client = self._blocking_client(
+            {"choices": [{"message": {"role": "assistant", "content": 123}}]})
+        with self.assertRaises(ModelError):
+            client.complete([{"role": "user", "content": "x"}], [])
+
+    def test_blocking_none_content_becomes_empty_text(self):
+        client = self._blocking_client(
+            {"choices": [{"message": {"role": "assistant", "content": None}}]})
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "")
+
+    def test_blocking_string_content_is_kept_verbatim(self):
+        client = self._blocking_client(
+            {"choices": [{"message": {"role": "assistant", "content": "hi",
+                                      "tool_calls": [{"id": "c1"}]}}]})
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual(completion.message["tool_calls"], [{"id": "c1"}])
+
 
 class BodyTests(unittest.TestCase):
     def test_tools_and_stream_options_are_only_sent_when_relevant(self):
