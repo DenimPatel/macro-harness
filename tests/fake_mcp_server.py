@@ -122,6 +122,9 @@ def main():
         line = line.strip()
         if not line:
             continue
+        if mode == "hang":
+            # Issue #40: stay alive but never reply, so initialize times out.
+            continue
         message = json.loads(line)
         if message.get("id") is None:
             continue  # a notification needs no reply

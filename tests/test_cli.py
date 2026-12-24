@@ -263,5 +263,46 @@ class Issue19Tests(unittest.TestCase):
         self.assertFalse(cli.meta(harness, "   ", out))
 
 
+class Issue44Tests(unittest.TestCase):
+    """Issue #44: repl must close the harness exactly once even when an
+    exception or KeyboardInterrupt escapes the loop (orphaned MCP servers)."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = os.path.realpath(self.directory.name)
+
+    def test_repl_closes_harness_on_unexpected_exception(self):
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+        with mock.patch.object(harness, "close") as close, \
+                mock.patch.object(harness, "run_user_turn",
+                                  side_effect=RuntimeError("boom")), \
+                mock.patch("builtins.input", side_effect=["hi"]):
+            with self.assertRaises(RuntimeError):
+                cli.repl(harness, out=out)
+        close.assert_called_once_with()
+
+    def test_repl_closes_harness_on_keyboard_interrupt_in_meta(self):
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+        with mock.patch.object(harness, "close") as close, \
+                mock.patch.object(harness, "compact_context",
+                                  side_effect=KeyboardInterrupt), \
+                mock.patch("builtins.input", side_effect=["/compact"]):
+            with self.assertRaises(KeyboardInterrupt):
+                cli.repl(harness, out=out)
+        close.assert_called_once_with()
+
+    def test_repl_closes_harness_exactly_once_on_exit_and_eof(self):
+        for label, side_effect in (("exit", ["/exit"]),
+                                   ("eof", EOFError())):
+            with self.subTest(label=label):
+                harness, _model, out = build_harness(
+                    self.root, [assistant("hi")])
+                with mock.patch.object(harness, "close") as close, \
+                        mock.patch("builtins.input", side_effect=side_effect):
+                    cli.repl(harness, out=out)
+                close.assert_called_once_with()
+
+
 if __name__ == "__main__":
     unittest.main()

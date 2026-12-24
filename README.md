@@ -271,14 +271,14 @@ including malformed tool calls, retryable errors and split SSE chunks.
 python3 -m unittest discover -s tests -t . -v
 ```
 
-275 tests cover: verbatim append and tool-call pairing, tool errors as results,
+297 tests cover: verbatim append and tool-call pairing, tool errors as results,
 the step cap, rule precedence, ask-to-deny without a human, always-allow
 persistence, workspace and symlink escapes, edit uniqueness, fold boundaries that
 never split a pair, compaction replay, resume, budget stops, parallel result
 ordering, subagent isolation and depth refusal, MCP discovery through the
 policy, and the one-shot `mh` invocation. `tests/fake_mcp_server.py` is a real
 MCP server over stdio. 8 more tests in `tests/test_readme.py`
-cover the README itself (283 total).
+cover the README itself (305 total).
 
 ## Live smoke checklist
 

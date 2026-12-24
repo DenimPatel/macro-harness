@@ -5,6 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from macroharness import mcp as mcp_mod
 from macroharness.mcp import McpError, McpServer
@@ -282,6 +283,78 @@ class McpTests(unittest.TestCase):
         tools = server.start()
         self.assertEqual([t["name"] for t in tools], ["echo"])
         self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
+
+
+    def test_failed_start_leaves_no_process_or_threads(self):
+        # Issue #40 criterion 1: a start() that fails in the handshake
+        # (server never replies -> timeout) must not leak child/threads.
+        server = McpServer("srv", fake_server_config("hang"), self.root, timeout=1)
+        self.addCleanup(server.close)
+        with self.assertRaises(McpError):
+            server.start()
+        self.assertIsNotNone(server.process)
+        self.assertIsNotNone(server.process.poll())
+        self.assertFalse(server._stdout_thread.is_alive())
+        self.assertFalse(server._stderr_thread.is_alive())
+
+    def test_interrupted_start_leaves_no_process_or_threads(self):
+        # Issue #40 criterion 1: KeyboardInterrupt (BaseException) during
+        # the handshake must clean up just like an ordinary failure.
+        server = McpServer("srv", fake_server_config(""), self.root, timeout=5)
+        self.addCleanup(server.close)
+        def boom(method, params):
+            raise KeyboardInterrupt
+        server._request = boom
+        with self.assertRaises(KeyboardInterrupt):
+            server.start()
+        self.assertIsNotNone(server.process)
+        self.assertIsNotNone(server.process.poll())
+        self.assertFalse(server._stdout_thread.is_alive())
+        self.assertFalse(server._stderr_thread.is_alive())
+
+    def test_keyboard_interrupt_starting_second_server_closes_first(self):
+        # Issue #40 criterion 2: KI while starting the second server
+        # closes the first (load_servers handles BaseException) and
+        # also the interrupted second server.
+        config = {"servers": {
+            "first": {"command": sys.executable, "args": [FAKE_SERVER]},
+            "second": {"command": sys.executable, "args": [FAKE_SERVER]},
+        }}
+        seen = []
+        orig_start = McpServer.start
+        def flaky(self):
+            seen.append(self)
+            tools = orig_start(self)
+            if self.name == "second":
+                raise KeyboardInterrupt
+            return tools
+        with mock.patch.object(McpServer, "start", flaky):
+            with self.assertRaises(KeyboardInterrupt):
+                mcp_mod.load_servers(Registry(), config, self.root,
+                                     out=lambda _: None)
+        self.addCleanup(lambda: [s.close() for s in seen])
+        self.assertEqual([s.name for s in seen], ["first", "second"])
+        for srv in seen:
+            self.assertIsNotNone(srv.process)
+            self.assertIsNotNone(srv.process.poll(),
+                                 "%s process leaked" % srv.name)
+
+    def test_second_start_on_running_server_does_not_leak(self):
+        # Issue #40 criterion 3: a second start() either refuses
+        # (first stays live/usable) or closes the first; never leaks.
+        server = McpServer("srv", fake_server_config(""), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        first = server.process
+        try:
+            server.start()
+        except Exception:
+            self.assertIs(server.process, first)
+            self.assertIsNone(first.poll())
+            self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
+        else:
+            self.assertIsNot(server.process, first)
+            self.assertIsNotNone(first.poll())
 
     def test_no_leaked_process_after_close(self):
         server = McpServer("flood", fake_server_config("flood"), self.root, timeout=5)

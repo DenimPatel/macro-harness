@@ -51,6 +51,9 @@ class McpServer:
         self._stderr_thread = None
 
     def start(self):
+        if self.process is not None and self.process.poll() is None:  # Issue #40: second start() leaked the first child
+            raise McpError("%s: already running" % self.name)
+        if self.process is not None: self.close(); self._stdout_eof.clear()
         command = [self.spec["command"]] + list(self.spec.get("args") or [])
         env = dict(os.environ)
         env.update(self.spec.get("env") or {})
@@ -69,27 +72,29 @@ class McpServer:
         self._stdout_thread.start()
         self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
         self._stderr_thread.start()
-        self._request("initialize", {
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "macro-harness", "version": "0.1.0"},
-        })
-        self._notify("notifications/initialized", {})
-        # Issue #12: follow tools/list pagination until no nextCursor.
-        tools = []
-        cursor = None
-        seen_cursors = set()
-        while True:
-            params = {} if cursor is None else {"cursor": cursor}
-            result = self._request("tools/list", params) or {}
-            if not isinstance(result, dict):
-                break
-            tools.extend(result.get("tools") or [])
-            cursor = result.get("nextCursor")
-            if not cursor or cursor in seen_cursors:
-                break
-            seen_cursors.add(cursor)
-        return tools
+        try:
+            self._request("initialize", {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "macro-harness", "version": "0.1.0"},
+            })
+            self._notify("notifications/initialized", {})
+            # Issue #12: follow tools/list pagination until no nextCursor.
+            tools = []
+            cursor = None
+            seen_cursors = set()
+            while True:
+                params = {} if cursor is None else {"cursor": cursor}
+                result = self._request("tools/list", params) or {}
+                if not isinstance(result, dict):
+                    break
+                tools.extend(result.get("tools") or [])
+                cursor = result.get("nextCursor")
+                if not cursor or cursor in seen_cursors:
+                    break
+                seen_cursors.add(cursor)
+            return tools
+        except BaseException: self.close(); raise  # Issue #40
 
     def _read_stdout(self):
         try:
@@ -317,8 +322,9 @@ def load_servers(registry, config, root, out=print, attempts=2):
             try:
                 tools = server.start()
                 break
-            except Exception as error:
+            except BaseException as error:
                 server.close()
+                if not isinstance(error, Exception): [s.close() for s in opened]; raise
                 if attempt == attempts:
                     out("mcp: %s unavailable: %s" % (name, error))
         if tools is None:
@@ -344,9 +350,10 @@ def load_servers(registry, config, root, out=print, attempts=2):
                     continue
                 registry.register(tool)
                 registered += 1
-        except Exception as error:
+        except BaseException as error:
             # Never leak a started server on an unexpected failure.
             server.close()
+            if not isinstance(error, Exception): [s.close() for s in opened]; raise
             out("mcp: %s unavailable: %s" % (name, error))
             continue
         opened.append(server)

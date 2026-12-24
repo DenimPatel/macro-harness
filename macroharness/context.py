@@ -163,12 +163,13 @@ def render(messages, per_message=SUMMARY_MAX_CHARS_PER_MESSAGE):
     lines = []
     for message in messages or []:
         if not isinstance(message, dict):
-            lines.append("?: %s" % _content_text(message))
+            text = _content_text(message)
+            if len(text) > per_message:
+                text = text[:per_message] + "... [truncated]"
+            lines.append("?: %s" % text)
             continue
         role = message.get("role", "?")
         body = _content_text(message.get("content"))
-        if len(body) > per_message:
-            body = body[:per_message] + "... [truncated]"
         calls = message.get("tool_calls")
         if calls:
             if not isinstance(calls, (list, tuple)):
@@ -187,6 +188,13 @@ def render(messages, per_message=SUMMARY_MAX_CHARS_PER_MESSAGE):
                 else:
                     rendered.append("tool_call %s(%s)" % (None, call))
             body += "\n" + "\n".join(rendered)
+        # Issue #51: cap the combined body (content plus rendered tool
+        # calls), not just the content. Previously a huge argument (or
+        # many calls) was appended uncapped after the truncated content,
+        # defeating SUMMARY_MAX_CHARS_PER_MESSAGE and letting the
+        # summarizer request exceed the context limit itself.
+        if len(body) > per_message:
+            body = body[:per_message] + "... [truncated]"
         lines.append("%s: %s" % (role, body))
     return "\n\n".join(lines)
 

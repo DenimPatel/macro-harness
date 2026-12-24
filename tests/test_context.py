@@ -134,6 +134,65 @@ class RenderTests(unittest.TestCase):
         self.assertIn("... [truncated]", rendered)
         self.assertNotIn("x" * 2000, rendered)
 
+    def test_render_caps_huge_string_argument(self):
+        # Issue #51: a huge tool_call argument must not defeat the
+        # per-message cap (previously appended uncapped after the
+        # truncated content).
+        rendered = context.render(
+            [{"role": "assistant", "content": "hi",
+              "tool_calls": [{"function": {"name": "foo",
+                                           "arguments": "x" * 100000}}]}])
+        bound = (len("assistant: ") + context.SUMMARY_MAX_CHARS_PER_MESSAGE
+                 + len("... [truncated]"))
+        self.assertLessEqual(len(rendered), bound)
+        self.assertIn("... [truncated]", rendered)
+        self.assertIn("tool_call foo(", rendered)
+        self.assertNotIn("x" * 2000, rendered)
+
+    def test_render_caps_huge_dict_argument(self):
+        # Issue #51: dict-form arguments are capped too.
+        rendered = context.render(
+            [{"role": "assistant", "content": "hi",
+              "tool_calls": [{"function": {"name": "foo",
+                                           "arguments": {"payload": "y" * 100000}}}]}])
+        bound = (len("assistant: ") + context.SUMMARY_MAX_CHARS_PER_MESSAGE
+                 + len("... [truncated]"))
+        self.assertLessEqual(len(rendered), bound)
+        self.assertIn("... [truncated]", rendered)
+        self.assertNotIn("y" * 2000, rendered)
+
+    def test_render_caps_many_tool_calls(self):
+        # Issue #51: many calls together are capped per message, not
+        # merely per call.
+        calls = [{"function": {"name": "foo", "arguments": "z" * 500}}
+                 for _ in range(100)]
+        rendered = context.render(
+            [{"role": "assistant", "content": "hi", "tool_calls": calls}])
+        bound = (len("assistant: ") + context.SUMMARY_MAX_CHARS_PER_MESSAGE
+                 + len("... [truncated]"))
+        self.assertLessEqual(len(rendered), bound)
+        self.assertIn("... [truncated]", rendered)
+        self.assertNotIn("z" * 2000, rendered)
+
+    def test_render_caps_content_and_arguments_together(self):
+        # Issue #51: content plus tool calls share one per-message cap;
+        # a custom per_message is honoured for the combined output.
+        rendered = context.render(
+            [{"role": "assistant", "content": "a" * 5000,
+              "tool_calls": [{"function": {"name": "foo",
+                                           "arguments": "x" * 100000}}]}])
+        bound = (len("assistant: ") + context.SUMMARY_MAX_CHARS_PER_MESSAGE
+                 + len("... [truncated]"))
+        self.assertLessEqual(len(rendered), bound)
+        rendered = context.render(
+            [{"role": "assistant", "content": "hi",
+              "tool_calls": [{"function": {"name": "foo",
+                                           "arguments": "x" * 100000}}]}],
+            per_message=100)
+        self.assertLessEqual(
+            len(rendered), len("assistant: ") + 100 + len("... [truncated]"))
+        self.assertIn("... [truncated]", rendered)
+
 
 class FoldBoundaryTests(unittest.TestCase):
     def test_short_conversations_are_not_folded(self):

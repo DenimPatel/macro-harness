@@ -14,7 +14,9 @@ class ReplayTests(unittest.TestCase):
         events = [
             {"t": "system", "text": "sys"},
             {"t": "user", "text": "hi"},
-            {"t": "assistant", "message": {"role": "assistant", "content": "hello"}},
+            {"t": "assistant", "message": {"role": "assistant", "content": "hello",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "read_file", "arguments": "{}"}}]}},
             {"t": "tool", "tool_call_id": "c1", "content": "result"},
             {"t": "budget", "spent": 10, "limit": 5},
             {"t": "rule", "tool": "run_bash", "arg": "git *", "verb": "allow"},
@@ -22,7 +24,9 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(messages_from_events(events), [
             {"role": "system", "content": "sys"},
             {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "hello"},
+            {"role": "assistant", "content": "hello",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "read_file", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "c1", "content": "result"},
         ])
 
@@ -87,6 +91,107 @@ class ReplayTests(unittest.TestCase):
         ]
         self.assertEqual(messages_from_events(events),
                          [{"role": "user", "content": "hi"}])
+
+    def test_replay_synthesizes_error_result_for_unpaired_call_before_next_user(self):
+        # Crash after the assistant message was logged but before tools ran:
+        # replay must insert an error result before the next user message.
+        assistant = {"role": "assistant", "content": "",
+                     "tool_calls": [{"id": "c1", "type": "function",
+                                     "function": {"name": "read_file",
+                                                  "arguments": "{}"}}]}
+        events = [
+            {"t": "user", "text": "hi"},
+            {"t": "assistant", "message": assistant},
+            {"t": "user", "text": "continue please"},
+        ]
+        messages = messages_from_events(events)
+        self.assertEqual(messages[0], {"role": "user", "content": "hi"})
+        self.assertEqual(messages[1], assistant)
+        self.assertEqual(messages[2]["role"], "tool")
+        self.assertEqual(messages[2]["tool_call_id"], "c1")
+        self.assertIn("error", messages[2]["content"].lower())
+        self.assertEqual(messages[3], {"role": "user", "content": "continue please"})
+        self.assertEqual(len(messages), 4)
+
+    def test_replay_synthesizes_unpaired_calls_at_end_of_log_in_order(self):
+        # Crash at the very end of the log: no next user event exists yet,
+        # but the resumed transcript must still be provider-valid.
+        events = [
+            {"t": "assistant", "message": {"role": "assistant", "content": "",
+             "tool_calls": [
+                 {"id": "c1", "type": "function",
+                  "function": {"name": "read_file", "arguments": "{}"}},
+                 {"id": "c2", "type": "function",
+                  "function": {"name": "run_bash", "arguments": "{}"}},
+             ]}},
+        ]
+        messages = messages_from_events(events)
+        self.assertEqual([m["role"] for m in messages],
+                         ["assistant", "tool", "tool"])
+        self.assertEqual([m["tool_call_id"] for m in messages[1:]], ["c1", "c2"])
+        for message in messages[1:]:
+            self.assertIn("error", message["content"].lower())
+
+    def test_replay_synthesizes_only_unpaired_calls_and_keeps_paired_unchanged(self):
+        events = [
+            {"t": "assistant", "message": {"role": "assistant", "content": "",
+             "tool_calls": [
+                 {"id": "c1", "type": "function",
+                  "function": {"name": "read_file", "arguments": "{}"}},
+                 {"id": "c2", "type": "function",
+                  "function": {"name": "run_bash", "arguments": "{}"}},
+             ]}},
+            {"t": "tool", "tool_call_id": "c1", "content": "real result"},
+            {"t": "user", "text": "next"},
+        ]
+        messages = messages_from_events(events)
+        self.assertEqual(messages[1],
+                         {"role": "tool", "tool_call_id": "c1",
+                          "content": "real result"})
+        self.assertEqual(messages[2]["tool_call_id"], "c2")
+        self.assertIn("error", messages[2]["content"].lower())
+        self.assertEqual(messages[3], {"role": "user", "content": "next"})
+        self.assertEqual(len(messages), 4)
+
+    def test_replay_does_not_double_synthesize_when_a_result_event_exists(self):
+        # Write-time path already recorded an (error) result: replay must
+        # keep exactly that one and synthesize nothing more.
+        events = [
+            {"t": "assistant", "message": {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "read_file",
+                                          "arguments": "{}"}}]}},
+            {"t": "tool", "tool_call_id": "c1",
+             "content": "error: malformed tool_call"},
+            {"t": "user", "text": "next"},
+        ]
+        self.assertEqual(messages_from_events(events), [
+            events[0]["message"],
+            {"role": "tool", "tool_call_id": "c1",
+             "content": "error: malformed tool_call"},
+            {"role": "user", "content": "next"},
+        ])
+
+    def test_replay_drops_orphan_and_duplicate_tool_results(self):
+        events = [
+            {"t": "user", "text": "hi"},
+            {"t": "assistant", "message": {"role": "assistant", "content": "hello"}},
+            {"t": "tool", "tool_call_id": "cX", "content": "orphan"},
+            {"t": "assistant", "message": {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "read_file",
+                                          "arguments": "{}"}}]}},
+            {"t": "tool", "tool_call_id": "c1", "content": "real"},
+            {"t": "tool", "tool_call_id": "c1", "content": "duplicate"},
+            {"t": "user", "text": "after"},
+        ]
+        self.assertEqual(messages_from_events(events), [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            events[3]["message"],
+            {"role": "tool", "tool_call_id": "c1", "content": "real"},
+            {"role": "user", "content": "after"},
+        ])
 
 
 class SessionTests(unittest.TestCase):

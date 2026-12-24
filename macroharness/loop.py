@@ -194,10 +194,44 @@ class Harness:
                           "error": error, "tool": self.registry.get(name),
                           "decision": None, "result": None, "ms": None,
                           "done": False})
-        for plan in plans:
-            if plan["error"] or plan["tool"] is None:
-                continue
-            plan["decision"] = self.permissions.authorize(plan["name"], plan["arguments"])
+
+        def append_results(interrupt=None):
+            # Invariant 2: exactly one result per call, appended in call
+            # order. On interrupt, every not-yet-done plan gets an error
+            # result instead of its real one, so the live list and the
+            # session log are paired before the exception propagates
+            # (issue #43). Replay (issue #5) only repairs calls with no
+            # result event, so these are never double-synthesized.
+            for plan in plans:
+                interrupted = interrupt is not None and not plan["done"]
+                if interrupted:
+                    content = truncate(
+                        "error: interrupted (%s: %s)"
+                        % (type(interrupt).__name__, interrupt))
+                    plan["result"] = content
+                    plan["done"] = True
+                else:
+                    content = truncate(str(plan["result"]))
+                call_id = plan["call_id"]
+                self.messages.append({"role": "tool", "tool_call_id": call_id,
+                                      "content": content})
+                self.session.append({
+                    "t": "tool", "tool_call_id": call_id, "name": plan["name"],
+                    "content": content, "ms": plan["ms"],
+                    "decision": plan["decision"].verb if plan["decision"] else "error",
+                    "note": plan["decision"].note if plan["decision"] else plan["error"],
+                })
+                summary = "interrupted" if interrupted else self._summary(plan)
+                self.out("  %s: %s" % (plan["name"], summary))
+
+        try:
+            for plan in plans:
+                if plan["error"] or plan["tool"] is None:
+                    continue
+                plan["decision"] = self.permissions.authorize(plan["name"], plan["arguments"])
+        except BaseException as error:
+            append_results(error)
+            raise
 
         def runnable(plan):
             return (not plan["error"] and plan["tool"] is not None
@@ -214,13 +248,24 @@ class Harness:
             if len(segment) == 1:
                 invoke(segment[0])
                 return
-            with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(MAX_PARALLEL_TOOLS, len(segment))) as pool:
-                futures = {pool.submit(self._invoke, plan): plan for plan in segment}
+            pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(MAX_PARALLEL_TOOLS, len(segment)))
+            futures = {}
+            try:
+                futures = {pool.submit(self._invoke, plan): plan
+                           for plan in segment}
                 for future in concurrent.futures.as_completed(futures):
                     plan = futures[future]
                     plan["result"] = future.result()
                     plan["done"] = True
+            finally:
+                # Issue #43: never block on shutdown (the `with` form's
+                # shutdown(wait=True) waits for the slowest worker). Cancel
+                # what has not started, abandon what is running; both exist
+                # in Python 3.8, unlike cancel_futures (3.9+).
+                for future in futures:
+                    future.cancel()
+                pool.shutdown(wait=False)
 
         # Execute in call order, in segments separated by mutating calls:
         # consecutive runnable read-only calls run in parallel, but a
@@ -230,34 +275,29 @@ class Harness:
         # no tool, so they are not barriers. Completion is tracked with
         # "done", not "result is None": a tool may legitimately return
         # None, and must still be invoked exactly once.
-        segment = []
-        for plan in plans:
-            if runnable(plan) and plan["tool"].read_only:
-                segment.append(plan)
-            elif runnable(plan):  # mutating barrier
-                flush(segment)
-                segment = []
-                invoke(plan)
-            else:
-                invoke(plan)
-        flush(segment)
-        for plan in plans:
-            if not plan["done"]:
-                invoke(plan)
 
-        # Invariant 2: exactly one result per call, appended in call order.
-        for plan in plans:
-            content = truncate(str(plan["result"]))
-            call_id = plan["call_id"]
-            self.messages.append({"role": "tool", "tool_call_id": call_id,
-                                  "content": content})
-            self.session.append({
-                "t": "tool", "tool_call_id": call_id, "name": plan["name"],
-                "content": content, "ms": plan["ms"],
-                "decision": plan["decision"].verb if plan["decision"] else "error",
-                "note": plan["decision"].note if plan["decision"] else plan["error"],
-            })
-            self.out("  %s: %s" % (plan["name"], self._summary(plan)))
+        segment = []
+        try:
+            for plan in plans:
+                if runnable(plan) and plan["tool"].read_only:
+                    segment.append(plan)
+                elif runnable(plan):  # mutating barrier
+                    flush(segment)
+                    segment = []
+                    invoke(plan)
+                else:
+                    invoke(plan)
+            flush(segment)
+            for plan in plans:
+                if not plan["done"]:
+                    invoke(plan)
+        except BaseException as error:
+            # KeyboardInterrupt/SystemExit from a tool (sequential or via
+            # future.result()) or delivered to this thread while waiting
+            # on the pool: pair every planned call, then propagate.
+            append_results(error)
+            raise
+        append_results()
 
     def _invoke(self, plan):
         if plan["error"]:

@@ -1,10 +1,15 @@
 """Containment and the built-in tools."""
 
+import gc
 import os
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import warnings
 from unittest import mock
 
 from macroharness import tools
@@ -300,6 +305,108 @@ class ToolTests(unittest.TestCase):
         result = registry.get("run_bash").func(
             command='%s -c "import time; time.sleep(10)"' % sys.executable)
         self.assertIn("timed out", result)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups / shell job syntax")
+    def test_bash_keyboard_interrupt_kills_process_group(self):
+        # Issue #41: SIGINT during `sleep 30 & wait` must kill the whole
+        # process group (leader + background child), propagate as
+        # KeyboardInterrupt promptly, and leave no drain threads behind.
+        containment = tools.Containment(self.root, timeout=10)
+        registry = tools.default_registry(containment)
+        before_threads = set(threading.enumerate())
+        timer = threading.Timer(0.5, os.kill,
+                                args=(os.getpid(), signal.SIGINT))
+        started = time.monotonic()
+        timer.start()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                registry.get("run_bash").func(
+                    command="sleep 30 & echo $! > bg.pid; wait")
+        finally:
+            timer.cancel()
+            timer.join(timeout=2)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 5.0)
+        with open(os.path.join(self.root, "bg.pid")) as handle:
+            child_pid = int(handle.read().strip())
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.1)
+        if alive:  # do not leak the child into the test environment
+            try:
+                os.kill(child_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.assertFalse(alive,
+                         "background child %d survived KeyboardInterrupt" % child_pid)
+        extra = [thread for thread in threading.enumerate()
+                 if thread not in before_threads and thread.is_alive()]
+        self.assertEqual(extra, [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups / shell job syntax")
+    def test_bash_keyboard_interrupt_closes_pipes_and_joins_threads(self):
+        # Issue #41 (deterministic variant): a KeyboardInterrupt raised
+        # from process.wait must still close both pipes and join the
+        # drain threads, so no ResourceWarning / leaked threads remain.
+        containment = tools.Containment(self.root, timeout=10)
+        registry = tools.default_registry(containment)
+        real_popen = subprocess.Popen
+        captured = {}
+
+        def capturing_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            captured["process"] = proc
+            real_wait = proc.wait
+            calls = {"count": 0}
+
+            def flaky_wait(timeout=None):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    time.sleep(0.5)  # let the shell write bg.pid
+                    raise KeyboardInterrupt
+                return real_wait(timeout=timeout)
+
+            proc.wait = flaky_wait
+            return proc
+
+        before_threads = set(threading.enumerate())
+        with mock.patch.object(tools.subprocess, "Popen", capturing_popen):
+            with self.assertRaises(KeyboardInterrupt):
+                registry.get("run_bash").func(
+                    command="sleep 30 & echo $! > bg.pid; wait")
+        proc = captured["process"]
+        # Clean up any leaked background child before asserting, so a
+        # red run does not leave a stray `sleep 30` behind.
+        leaked_pid = None
+        pid_path = os.path.join(self.root, "bg.pid")
+        if os.path.exists(pid_path):
+            with open(pid_path) as handle:
+                text = handle.read().strip()
+            if text:
+                leaked_pid = int(text)
+                try:
+                    os.kill(leaked_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(proc.stderr.closed)
+        self.assertIsNotNone(proc.poll())
+        extra = [thread for thread in threading.enumerate()
+                 if thread not in before_threads and thread.is_alive()]
+        self.assertEqual(extra, [])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            del proc
+            captured.clear()
+            gc.collect()
+        resource_warnings = [w for w in caught
+                             if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(resource_warnings, [])
 
 
 class DecodeTests(unittest.TestCase):

@@ -189,27 +189,29 @@ def meta(harness, line, out):
 
 
 def repl(harness, out=print):
-    out(BANNER)
-    while True:
-        try:
-            line = input("\nyou> ")
-        except (EOFError, KeyboardInterrupt):
-            out("")
-            break
-        line = line.strip()
-        if not line:
-            continue
-        if line.startswith("/"):
-            if meta(harness, line, out):
+    try:
+        out(BANNER)
+        while True:
+            try:
+                line = input("\nyou> ")
+            except (EOFError, KeyboardInterrupt):
+                out("")
                 break
-            continue
-        try:
-            harness.run_user_turn(line)
-        except ModelError as error:
-            out("[error: %s; continuing]" % error)
-        except KeyboardInterrupt:
-            out("\n[turn interrupted; the session is kept]")
-    harness.close()
+            line = line.strip()
+            if not line:
+                continue
+            if line.startswith("/"):
+                if meta(harness, line, out):
+                    break
+                continue
+            try:
+                harness.run_user_turn(line)
+            except ModelError as error:
+                out("[error: %s; continuing]" % error)
+            except KeyboardInterrupt:
+                out("\n[turn interrupted; the session is kept]")
+    finally:
+        harness.close()
 
 
 def main(argv=None):

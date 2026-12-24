@@ -1,6 +1,7 @@
 """The loop's job: append verbatim, pair every call with one result, keep going."""
 
 import os
+import signal
 import tempfile
 import threading
 import time
@@ -466,6 +467,119 @@ class ParallelToolTests(unittest.TestCase):
         results = [m for m in harness.messages if m["role"] == "tool"]
         self.assertEqual([m["tool_call_id"] for m in results],
                          ["c1", "c2", "c3", "c4", "c5"])
+
+
+class ParallelInterruptTests(unittest.TestCase):
+    """Issue #43: BaseException during tool calls must not strand workers
+    or leave unpaired assistant tool_calls in the live list or the log."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = os.path.realpath(self.directory.name)
+
+    @staticmethod
+    def slow(name, seconds):
+        def func():
+            time.sleep(seconds)
+            return name
+        return tools.Tool(name, "sleep", {"type": "object", "properties": {}},
+                          func, read_only=True)
+
+    @staticmethod
+    def raiser(name="raiser", read_only=True):
+        def func():
+            raise KeyboardInterrupt("stop")
+        return tools.Tool(name, "raise KI", {"type": "object", "properties": {}},
+                          func, read_only=read_only)
+
+    def assert_paired(self, harness, expected_ids):
+        results = [m for m in harness.messages if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in results], expected_ids)
+        for result in results:
+            self.assertIn("error", result["content"])
+            self.assertIn("interrupt", result["content"].lower())
+        # Replay yields exactly the live list: one result per call, no
+        # double-synthesis and no dangling tool_calls.
+        self.assertEqual(harness.session.messages(), harness.messages)
+
+    def test_keyboard_interrupt_in_parallel_batch_abandons_slow_worker_and_pairs_results(self):
+        extras = [self.slow("slow", 3), self.raiser()]
+        replies = [
+            assistant(tool_calls=[call("slow", {}, call_id="c1"),
+                                  call("raiser", {}, call_id="c2")]),
+            assistant("done"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies, extra_tools=extras)
+        started = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            harness.run_user_turn("run both")
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5)  # slow worker abandoned, not waited for
+        self.assert_paired(harness, ["c1", "c2"])
+
+    def test_sigint_during_parallel_batch_returns_promptly_and_pairs_results(self):
+        extras = [self.slow("slow1", 3), self.slow("slow2", 3)]
+        replies = [
+            assistant(tool_calls=[call("slow1", {}, call_id="c1"),
+                                  call("slow2", {}, call_id="c2")]),
+            assistant("done"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies, extra_tools=extras)
+        timer = threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT))
+        timer.start()
+        started = time.monotonic()
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                harness.run_user_turn("run both")
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5)
+        self.assert_paired(harness, ["c1", "c2"])
+
+    def test_keyboard_interrupt_in_sequential_call_pairs_every_planned_call(self):
+        ran = []
+        def reader():
+            ran.append("reader")
+            return "reader"
+        extras = [self.raiser("boom", read_only=False),
+                  tools.Tool("reader", "read", {"type": "object", "properties": {}},
+                             reader, read_only=True)]
+        replies = [
+            assistant(tool_calls=[call("boom", {}, call_id="c1"),
+                                  call("reader", {}, call_id="c2")]),
+            assistant("done"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies, extra_tools=extras)
+        with self.assertRaises(KeyboardInterrupt):
+            harness.run_user_turn("run both")
+        self.assertEqual(ran, [])  # nothing after the interrupt is executed
+        self.assert_paired(harness, ["c1", "c2"])
+
+    def test_keyboard_interrupt_inside_subagent_pairs_sub_and_parent_results(self):
+        from macroharness.session import Session
+        extras = [self.slow("slow", 3), self.raiser()]
+        replies = [
+            assistant(tool_calls=[call("task", {"prompt": "delegate"}, call_id="c0")]),
+            assistant(tool_calls=[call("slow", {}, call_id="c1"),
+                                  call("raiser", {}, call_id="c2")]),
+            assistant("done"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies, extra_tools=extras)
+        started = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            harness.run_user_turn("delegate")
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5)
+        self.assert_paired(harness, ["c0"])
+        sub = Session.at(harness.sessions_dir, harness.session.id + ".sub-1")
+        sub_results = [m for m in sub.messages() if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in sub_results], ["c1", "c2"])
+        for result in sub_results:
+            self.assertIn("error", result["content"])
+            self.assertIn("interrupt", result["content"].lower())
+
 
 
 if __name__ == "__main__":
