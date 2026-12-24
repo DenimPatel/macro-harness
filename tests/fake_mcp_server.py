@@ -36,6 +36,19 @@ def respond(message):
 
 
 def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "crash":
+        sys.stderr.write("fake server crashing\n")
+        sys.stderr.flush()
+        sys.exit(3)
+    if mode == "flood":
+        # >256 KiB of stderr before answering anything: fills the pipe
+        # buffer many times over, so an undrained stderr deadlocks.
+        line = "x" * 1023 + "\n"
+        for _ in range(300):
+            sys.stderr.write(line)
+        sys.stderr.write("FLOOD-TAIL-MARKER\n")
+        sys.stderr.flush()
     for line in sys.stdin:
         line = line.strip()
         if not line:

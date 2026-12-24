@@ -3,6 +3,7 @@
 import unittest
 
 from macroharness import context, session as session_mod
+from macroharness.model import ModelError
 from tests.fake_model import ScriptedModel, assistant
 
 
@@ -99,11 +100,11 @@ class CompactTests(unittest.TestCase):
         self.assertEqual(messages, conversation())
 
     def test_replaying_a_compaction_reproduces_the_live_list(self):
-        messages = conversation()
+        messages = padded(conversation())
         model = ScriptedModel([assistant("handover notes")])
         new_messages, event = context.compact(messages, model, context.Accounting())
 
-        events = [{"t": "system", "text": "sys"}]
+        events = [{"t": "system", "text": messages[0]["content"]}]
         for message in messages[1:]:
             if message["role"] == "assistant":
                 events.append({"t": "assistant", "message": message})
@@ -115,6 +116,21 @@ class CompactTests(unittest.TestCase):
         events.append(event)
 
         self.assertEqual(session_mod.messages_from_events(events), new_messages)
+
+    def test_compaction_rejected_when_summary_not_shorter_than_folded(self):
+        messages = padded(conversation())
+        huge = "x" * 10000
+        new_messages, event = context.compact(
+            messages, ScriptedModel([assistant(huge)]), context.Accounting())
+        self.assertIsNone(event)
+        self.assertEqual(new_messages, messages)
+
+    def test_compaction_summarizer_failure_leaves_messages_unchanged(self):
+        messages = padded(conversation())
+        new_messages, event = context.compact(
+            messages, ScriptedModel([ModelError("boom")]), context.Accounting())
+        self.assertIsNone(event)
+        self.assertEqual(new_messages, messages)
 
     def test_compaction_keeps_a_tool_pair_whole(self):
         messages = conversation_with_a_tool_pair()

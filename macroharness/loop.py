@@ -206,10 +206,15 @@ class Harness:
 
     def compact_context(self):
         before = context.estimate_tokens(self.messages)
-        messages, event = context.compact(
-            self.messages, self.model, self.accounting, budget=self.budget)
+        try:
+            messages, event = context.compact(
+                self.messages, self.model, self.accounting, budget=self.budget)
+        except Exception as error:  # compaction must never crash the turn
+            self.out("[compact: failed (%s); continuing uncompacted]" % error)
+            return None
         if event is None:
-            self.out("[compact: nothing safe to fold]")
+            self.out("[compact: skipped (nothing safe to fold, summarizer "
+                     "failed, or summary not shorter than the folded text)]")
             return None
         self.messages = messages
         self.session.append(event)

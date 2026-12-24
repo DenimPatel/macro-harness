@@ -5,7 +5,8 @@ import tempfile
 import time
 import unittest
 
-from macroharness import tools
+from macroharness import context, tools
+from macroharness.model import ModelError
 from tests.fake_model import assistant, build_harness, call
 
 
@@ -112,6 +113,40 @@ class LoopTests(unittest.TestCase):
         harness.run_user_turn("write a file")
         self.assertFalse(os.path.exists(os.path.join(self.root, "a.txt")))
         self.assertIn("denied", harness.messages[3]["content"])
+
+
+class AutoCompactFailureTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = os.path.realpath(self.directory.name)
+
+    def long_messages(self, harness):
+        harness.messages = [{"role": "system", "content": "sys"}] + [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": "x" * 30000}
+            for i in range(8)]
+        self.assertGreater(context.estimate_tokens(harness.messages),
+                           context.COMPACT_AT)
+
+    def test_summarizer_failure_does_not_crash_the_turn(self):
+        harness, _model, out = build_harness(
+            self.root, [ModelError("429 summarizer down"), assistant("main reply")])
+        self.long_messages(harness)
+        reply = harness.run_user_turn("hello")
+        self.assertEqual(reply, "main reply")
+        self.assertIn("compact", out.text)
+        self.assertNotIn("compact", [e.get("t") for e in harness.session.events()])
+
+    def test_oversized_summary_is_not_logged_or_applied(self):
+        harness, _model, out = build_harness(
+            self.root, [assistant("x" * 500000), assistant("main reply")])
+        self.long_messages(harness)
+        before = list(harness.messages)
+        reply = harness.run_user_turn("hello")
+        self.assertEqual(reply, "main reply")
+        self.assertNotIn("compact", [e.get("t") for e in harness.session.events()])
+        # only the new user turn and the reply were appended
+        self.assertEqual(harness.messages[:-2], before)
 
 
 class ParallelToolTests(unittest.TestCase):

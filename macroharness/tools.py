@@ -155,7 +155,8 @@ def _run_bash(containment, command):
         kwargs["start_new_session"] = True
     process = subprocess.Popen(
         command, shell=True, cwd=containment.root, env=containment.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace", **kwargs
     )
     try:
         stdout, stderr = process.communicate(timeout=containment.timeout)

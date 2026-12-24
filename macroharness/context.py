@@ -12,6 +12,8 @@ boundary exists.
 
 import json
 
+from .model import ModelError
+
 CHARS_PER_TOKEN = 4
 CONTEXT_LIMIT = 64_000
 COMPACT_AT = int(CONTEXT_LIMIT * 0.75)
@@ -122,7 +124,8 @@ def compact(messages, model, accounting, budget=None):
     """Fold the old half of the context into one summary message.
 
     Returns (messages, event). event is None when nothing safe could be folded,
-    and the caller should say so rather than pretending it compacted.
+    when the summarizer fails, or when the summary is not shorter than the
+    folded text; the caller should say so rather than pretending it compacted.
     """
     boundary = fold_boundary(messages)
     if boundary is None:
@@ -135,16 +138,24 @@ def compact(messages, model, accounting, budget=None):
     ]
     if budget is not None and accounting.total >= budget:
         return messages, None
-    completion = model.complete(request, [])
+    try:
+        completion = model.complete(request, [])
+    except ModelError:
+        # Compaction is best-effort: a failed summarizer must not crash the
+        # turn (auto-compact) or the REPL (/compact). Leave messages intact.
+        return messages, None
     accounting.add(completion.usage, request, completion.message)
     summary = (completion.message.get("content") or "").strip()
     if not summary:
         return messages, None
+    summary_message = {"role": "system",
+                       "content": "[summary of %d earlier messages] %s"
+                                  % (len(folded), summary)}
+    if estimate_tokens([summary_message]) >= estimate_tokens(folded):
+        # A summary no shorter than what it replaces only grows the context.
+        return messages, None
     folded_indexes = list(range(1, boundary))
-    new_messages = ([messages[0],
-                     {"role": "system", "content": "[summary of %d earlier messages] %s"
-                      % (len(folded), summary)}]
-                    + messages[boundary:])
+    new_messages = [messages[0], summary_message] + messages[boundary:]
     event = {
         "t": "compact",
         "folded": folded_indexes,

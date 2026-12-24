@@ -6,7 +6,9 @@ import unittest
 from unittest import mock
 
 from macroharness import __main__ as cli
+from macroharness.model import ModelError
 from macroharness.permissions import PolicyError
+from tests.test_context import padded, conversation
 from tests.fake_model import Collector, ScriptedModel, assistant, build_harness
 
 
@@ -110,6 +112,15 @@ class MetaTests(unittest.TestCase):
     def test_exit_asks_the_repl_to_stop(self):
         harness, _model, out = build_harness(self.root, [assistant("hi")])
         self.assertTrue(cli.meta(harness, "/exit", out))
+
+    def test_compact_with_failing_summarizer_keeps_repl_running(self):
+        harness, _model, out = build_harness(self.root, [ModelError("boom")])
+        harness.messages = padded(conversation())
+        before = list(harness.messages)
+        with mock.patch("builtins.input", side_effect=["/compact", "/exit"]):
+            cli.repl(harness, out=out)
+        self.assertIn("compact", out.text)
+        self.assertEqual(harness.messages, before)
 
     def test_repl_runs_a_turn_then_exits(self):
         harness, _model, out = build_harness(self.root, [assistant("hello")])

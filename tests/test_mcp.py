@@ -3,8 +3,10 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 
+from macroharness.mcp import McpError, McpServer
 from tests.fake_model import assistant, build_harness, call
 
 FAKE_SERVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_mcp_server.py")
@@ -12,6 +14,10 @@ FAKE_SERVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_mcp
 
 def fake_config():
     return {"servers": {"fake": {"command": sys.executable, "args": [FAKE_SERVER]}}}
+
+
+def fake_server_config(mode):
+    return {"command": sys.executable, "args": [FAKE_SERVER, mode]}
 
 
 class McpTests(unittest.TestCase):
@@ -68,6 +74,38 @@ class McpTests(unittest.TestCase):
 
         self.assertIn("unavailable", out.text)
         self.assertEqual(harness.run_user_turn("hi"), "still here")
+
+    def test_stderr_flood_does_not_deadlock_and_tail_is_bounded(self):
+        server = McpServer("flood", fake_server_config("flood"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        tools = server.start()
+        self.assertEqual([t["name"] for t in tools], ["echo"])
+        self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
+        # The drain is asynchronous; give it a moment to consume the tail.
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and "FLOOD-TAIL-MARKER" not in server._stderr_tail:
+            time.sleep(0.01)
+        self.assertLessEqual(len(server._stderr_tail.encode("utf-8")), 8 * 1024)
+        self.assertIn("FLOOD-TAIL-MARKER", server._stderr_tail)
+
+    def test_crashing_server_fails_fast_with_exit_error(self):
+        server = McpServer("crash", fake_server_config("crash"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        started = time.monotonic()
+        with self.assertRaises(McpError) as caught:
+            server.start()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2)
+        message = str(caught.exception).lower()
+        self.assertNotIn("timed out", message)
+        self.assertTrue("exit" in message or "eof" in message, message)
+
+    def test_no_leaked_process_after_close(self):
+        server = McpServer("flood", fake_server_config("flood"), self.root, timeout=5)
+        server.start()
+        server.close()
+        self.assertIsNotNone(server.process)
+        self.assertIsNotNone(server.process.poll())
 
 
 if __name__ == "__main__":

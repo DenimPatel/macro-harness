@@ -133,7 +133,10 @@ def meta(harness, line, out):
     if command in ("/exit", "/quit"):
         return True
     if command == "/compact":
-        harness.compact_context()
+        try:
+            harness.compact_context()
+        except Exception as error:  # a failed fold must not kill the REPL
+            out("[compact: failed (%s); continuing uncompacted]" % error)
     elif command == "/tokens":
         out(harness.accounting.report())
         out("context now: ~%d tokens (compaction at ~%d)"
