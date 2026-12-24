@@ -98,7 +98,17 @@ def fold_boundary(messages, keep_recent=KEEP_RECENT):
     while boundary < len(messages) and messages[boundary].get("role") == "tool":
         boundary += 1
     if boundary >= len(messages):
-        return None
+        # The keep-recent window lands in a trailing tool-result run, so
+        # walking forward runs off the end. Walk back to the nearest
+        # earlier safe boundary instead: the assistant message issuing
+        # those calls, kept whole with its results. A boundary is safe
+        # when it is > 1 (something is actually folded) and the message
+        # at it is not a tool result (no pair is split).
+        boundary -= 1
+        while boundary > 1 and messages[boundary].get("role") == "tool":
+            boundary -= 1
+        if boundary <= 1 or messages[boundary].get("role") == "tool":
+            return None
     return boundary
 
 

@@ -141,24 +141,58 @@ class Harness:
             arguments, error = decode_args(function.get("arguments"))
             plans.append({"call": call, "name": name, "arguments": arguments,
                           "error": error, "tool": self.registry.get(name),
-                          "decision": None, "result": None, "ms": None})
+                          "decision": None, "result": None, "ms": None,
+                          "done": False})
         for plan in plans:
             if plan["error"] or plan["tool"] is None:
                 continue
             plan["decision"] = self.permissions.authorize(plan["name"], plan["arguments"])
 
-        runnable = [plan for plan in plans if not plan["error"]
-                    and plan["tool"] is not None and plan["decision"].allowed]
-        parallel = [plan for plan in runnable if plan["tool"].read_only]
-        if len(parallel) > 1:
+        def runnable(plan):
+            return (not plan["error"] and plan["tool"] is not None
+                    and plan["decision"] is not None
+                    and plan["decision"].allowed)
+
+        def invoke(plan):
+            plan["result"] = self._invoke(plan)
+            plan["done"] = True
+
+        def flush(segment):
+            if not segment:
+                return
+            if len(segment) == 1:
+                invoke(segment[0])
+                return
             with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=min(MAX_PARALLEL_TOOLS, len(parallel))) as pool:
-                futures = {pool.submit(self._invoke, plan): plan for plan in parallel}
+                    max_workers=min(MAX_PARALLEL_TOOLS, len(segment))) as pool:
+                futures = {pool.submit(self._invoke, plan): plan for plan in segment}
                 for future in concurrent.futures.as_completed(futures):
-                    futures[future]["result"] = future.result()
+                    plan = futures[future]
+                    plan["result"] = future.result()
+                    plan["done"] = True
+
+        # Execute in call order, in segments separated by mutating calls:
+        # consecutive runnable read-only calls run in parallel, but a
+        # runnable mutating call is a barrier -- every call before it
+        # finishes before it starts, and nothing after it starts until
+        # it finishes. Non-runnable calls (errors, unknown, denied) run
+        # no tool, so they are not barriers. Completion is tracked with
+        # "done", not "result is None": a tool may legitimately return
+        # None, and must still be invoked exactly once.
+        segment = []
         for plan in plans:
-            if plan["result"] is None:
-                plan["result"] = self._invoke(plan)
+            if runnable(plan) and plan["tool"].read_only:
+                segment.append(plan)
+            elif runnable(plan):  # mutating barrier
+                flush(segment)
+                segment = []
+                invoke(plan)
+            else:
+                invoke(plan)
+        flush(segment)
+        for plan in plans:
+            if not plan["done"]:
+                invoke(plan)
 
         # Invariant 2: exactly one result per call, appended in call order.
         for plan in plans:

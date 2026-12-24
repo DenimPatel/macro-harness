@@ -1,6 +1,10 @@
 """Retries and streaming: the two layers that sit inside the model client."""
 
+import io
 import unittest
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from unittest import mock
 
 from macroharness import model as model_mod
 from macroharness.model import Model, ModelError, with_retries
@@ -72,6 +76,63 @@ class RetryTests(unittest.TestCase):
 
         with_retries(operation, sleep=slept.append, jitter=lambda: 0)
         self.assertEqual(slept, [7])
+
+    def _retry_after_from_header(self, value):
+        """Drive Model._open with a 429 carrying the given Retry-After."""
+        import urllib.error
+        from email.message import Message
+        headers = Message()
+        headers["Retry-After"] = value
+        error = urllib.error.HTTPError(
+            "http://example.invalid/chat/completions", 429, "slow down",
+            headers, io.BytesIO(b"slow down"))
+        client = Model("http://example.invalid", "m", "k", stream=False)
+        with mock.patch.object(model_mod.urllib.request, "urlopen", side_effect=error):
+            with self.assertRaises(ModelError) as caught:
+                client._open([], [], False)
+        return caught.exception.retry_after
+
+    def test_retry_after_http_date_is_parsed(self):
+        when = datetime.now(timezone.utc) + timedelta(seconds=30)
+        retry_after = self._retry_after_from_header(format_datetime(when))
+        self.assertIsNotNone(retry_after)
+        self.assertGreaterEqual(retry_after, 0)
+        self.assertLessEqual(retry_after, 60)
+        self.assertAlmostEqual(retry_after, 30, delta=5)
+
+    def test_retry_after_negative_clamps_to_zero(self):
+        self.assertEqual(self._retry_after_from_header("-5"), 0.0)
+
+    def test_retry_after_above_sixty_clamps_to_sixty(self):
+        self.assertEqual(self._retry_after_from_header("999999"), 60.0)
+
+    def test_blocking_read_timeout_becomes_retryable_model_error(self):
+        class TimingOutResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def read(self):
+                raise TimeoutError("timed out")
+        client = Model("http://example.invalid", "m", "k", stream=False, max_retries=0)
+        client._open = lambda *_args: TimingOutResponse()
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertTrue(caught.exception.retryable)
+
+    def test_blocking_read_oserror_becomes_retryable_model_error(self):
+        class BrokenResponse:
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def read(self):
+                raise OSError("connection reset")
+        client = Model("http://example.invalid", "m", "k", stream=False, max_retries=0)
+        client._open = lambda *_args: BrokenResponse()
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertTrue(caught.exception.retryable)
 
     def test_backoff_grows(self):
         slept = []

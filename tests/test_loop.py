@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+import threading
 import time
 import unittest
 
@@ -200,6 +201,100 @@ class ParallelToolTests(unittest.TestCase):
         started = time.monotonic()
         harness.run_user_turn("run both")
         self.assertGreaterEqual(time.monotonic() - started, 0.55)
+
+    def test_mutating_call_is_a_barrier_between_readers(self):
+        # reader1, writer, reader2: writer must complete before reader2
+        # starts (and reader1 before writer starts), even though the two
+        # readers are both read-only. Results still land in call order.
+        events = []
+        lock = threading.Lock()
+
+        def recorder(name, seconds, read_only):
+            def func():
+                with lock:
+                    events.append(("start", name))
+                time.sleep(seconds)
+                with lock:
+                    events.append(("end", name))
+                return name
+            return tools.Tool(name, "record", {"type": "object", "properties": {}},
+                              func, read_only=read_only)
+
+        extras = [recorder("reader1", 0.05, True),
+                  recorder("writer", 0.2, False),
+                  recorder("reader2", 0.05, True)]
+        replies = [
+            assistant(tool_calls=[call("reader1", {}, call_id="c1"),
+                                  call("writer", {}, call_id="c2"),
+                                  call("reader2", {}, call_id="c3")]),
+            assistant("done"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies, extra_tools=extras)
+        harness.run_user_turn("run in order")
+
+        self.assertLess(events.index(("end", "reader1")),
+                        events.index(("start", "writer")))
+        self.assertLess(events.index(("end", "writer")),
+                        events.index(("start", "reader2")))
+        results = [m for m in harness.messages if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in results], ["c1", "c2", "c3"])
+        self.assertEqual([m["content"] for m in results],
+                         ["reader1", "writer", "reader2"])
+
+    def test_none_returning_read_only_tool_runs_exactly_once(self):
+        # A read-only tool returning None must not be re-run by the
+        # sequential pass that mops up plans without a result.
+        calls = []
+        lock = threading.Lock()
+
+        def none_func():
+            with lock:
+                calls.append("none_tool")
+            return None
+
+        extras = [tools.Tool("none_tool", "returns none",
+                             {"type": "object", "properties": {}},
+                             none_func, read_only=True),
+                  self.sleeper("other_reader", 0.05)]
+        replies = [
+            assistant(tool_calls=[call("none_tool", {}, call_id="c1"),
+                                  call("other_reader", {}, call_id="c2")]),
+            assistant("done"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies, extra_tools=extras)
+        harness.run_user_turn("run both")
+
+        self.assertEqual(calls, ["none_tool"])
+        results = [m for m in harness.messages if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in results], ["c1", "c2"])
+        self.assertEqual([m["content"] for m in results], ["None", "other_reader"])
+
+    def test_readers_parallel_within_segments_but_not_across_barrier(self):
+        # Two readers, a writer, two readers (0.3s each): segmented
+        # parallelism takes ~0.9s, fully sequential ~1.5s, and ignoring
+        # the barrier (all readers at once) ~0.6s.
+        extras = [self.sleeper("r1", 0.3), self.sleeper("r2", 0.3),
+                  self.sleeper("r3", 0.3), self.sleeper("r4", 0.3),
+                  tools.Tool("w1", "sleep", {"type": "object", "properties": {}},
+                             lambda: (time.sleep(0.3), "w1")[1], read_only=False)]
+        replies = [
+            assistant(tool_calls=[call("r1", {}, call_id="c1"),
+                                  call("r2", {}, call_id="c2"),
+                                  call("w1", {}, call_id="c3"),
+                                  call("r3", {}, call_id="c4"),
+                                  call("r4", {}, call_id="c5")]),
+            assistant("done"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies, extra_tools=extras)
+        started = time.monotonic()
+        harness.run_user_turn("run all")
+        elapsed = time.monotonic() - started
+
+        self.assertGreaterEqual(elapsed, 0.8)   # barrier respected
+        self.assertLess(elapsed, 1.25)          # readers within a segment parallel
+        results = [m for m in harness.messages if m["role"] == "tool"]
+        self.assertEqual([m["tool_call_id"] for m in results],
+                         ["c1", "c2", "c3", "c4", "c5"])
 
 
 if __name__ == "__main__":

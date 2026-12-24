@@ -6,11 +6,14 @@ here is still plain `urllib`, so the retry policy stays visible.
 """
 
 import json
+import math
 import random
 import socket
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 
 class ModelError(Exception):
@@ -30,6 +33,38 @@ class Completion:
         self.usage = usage or {}
 
 
+MAX_RETRY_AFTER = 60.0
+
+
+def _parse_retry_after(value):
+    """Parse a Retry-After header (delay-seconds or HTTP-date) to seconds.
+
+    Returns None when the value is absent or unparseable, otherwise a
+    delay clamped to [0, MAX_RETRY_AFTER] so a negative or absurd header
+    can never reach time.sleep.
+    """
+    if value is None:
+        return None
+    value = str(value).strip()
+    if not value:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - datetime.now(timezone.utc)).total_seconds()
+    if math.isnan(seconds):
+        return None
+    return max(0.0, min(MAX_RETRY_AFTER, seconds))
+
+
 def with_retries(operation, max_retries=3, sleep=time.sleep, jitter=random.random, out=None):
     """Run `operation`, retrying only errors that mark themselves retryable."""
     for attempt in range(max_retries + 1):
@@ -41,6 +76,8 @@ def with_retries(operation, max_retries=3, sleep=time.sleep, jitter=random.rando
             delay = error.retry_after
             if delay is None:
                 delay = min(2 ** attempt, 8) + jitter()
+            else:
+                delay = max(0.0, min(MAX_RETRY_AFTER, float(delay)))
             if out is not None:
                 out("model: %s; retrying in %.1fs" % (error, delay))
             sleep(delay)
@@ -142,10 +179,7 @@ class Model:
         except urllib.error.HTTPError as error:
             body = error.read().decode("utf-8", "replace")
             retry_after = error.headers.get("Retry-After") if error.headers else None
-            try:
-                retry_after = float(retry_after) if retry_after else None
-            except ValueError:
-                retry_after = None
+            retry_after = _parse_retry_after(retry_after)
             retryable = error.code == 429 or error.code >= 500
             raise ModelError("HTTP %s: %s" % (error.code, body.strip()),
                              retryable=retryable, retry_after=retry_after)
@@ -160,6 +194,9 @@ class Model:
                 payload = json.loads(response.read())
             except json.JSONDecodeError as error:
                 raise ModelError("model returned invalid JSON: %s" % error)
+            except (TimeoutError, OSError) as error:
+                raise ModelError("failed to read model response: %s" % error,
+                                 retryable=True)
         choices = payload.get("choices") or []
         if not choices:
             raise ModelError("model returned no choices: %s" % json.dumps(payload)[:400])

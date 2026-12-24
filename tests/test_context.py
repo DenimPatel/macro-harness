@@ -38,6 +38,21 @@ def conversation_with_a_tool_pair():
     ]
 
 
+def conversation_with_trailing_tool_run():
+    """Keep-recent window (last 6) lands inside a trailing tool-result run."""
+    return [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "one"},
+        {"role": "user", "content": "two"},
+        {"role": "user", "content": "three"},
+        {"role": "assistant", "content": "",
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "run_bash", "arguments": "{}"}}]},
+        *[{"role": "tool", "tool_call_id": "c%d" % i, "content": "exit 0"}
+          for i in range(1, 9)],
+    ]
+
+
 def padded(messages, size=400):
     """Long messages, so compaction visibly reduces the token count."""
     return [dict(message, content=(message.get("content") or "") + "x" * size)
@@ -67,6 +82,50 @@ class FoldBoundaryTests(unittest.TestCase):
         folded = conversation_with_a_tool_pair()[1:boundary]
         self.assertIn("tool_calls", folded[1])
         self.assertEqual([m["role"] for m in folded], ["user", "assistant", "tool", "tool"])
+
+    def test_boundary_falls_back_before_a_trailing_tool_run(self):
+        # len 13, keep_recent 6 -> naive boundary 7 is a tool result and
+        # walking forward runs off the end. Nearest earlier safe boundary
+        # is 4: the assistant issuing the calls, kept whole with its results.
+        messages = conversation_with_trailing_tool_run()
+        boundary = context.fold_boundary(messages)
+        self.assertEqual(boundary, 4)
+        self.assertEqual(messages[boundary]["role"], "assistant")
+        self.assertIn("tool_calls", messages[boundary])
+        self.assertEqual([m["role"] for m in messages[boundary:]],
+                         ["assistant"] + ["tool"] * 8)
+        self.assertEqual([m["role"] for m in messages[1:boundary]],
+                         ["user", "user", "user"])
+
+    def test_boundary_fallback_never_splits_a_tool_pair(self):
+        messages = conversation_with_trailing_tool_run()
+        for keep_recent in (1, 2, 3, 6, 8):
+            boundary = context.fold_boundary(messages, keep_recent=keep_recent)
+            self.assertIsNotNone(boundary)
+            self.assertGreater(boundary, 1)
+            self.assertLess(boundary, len(messages))
+            self.assertNotEqual(messages[boundary]["role"], "tool")
+            folded = messages[1:boundary]
+            kept = messages[boundary:]
+            # No tool_call is folded away from its results, and no result
+            # is kept without its call.
+            self.assertFalse(any("tool_calls" in m for m in folded))
+            self.assertFalse(any(m["role"] == "tool" for m in folded))
+            self.assertIn("tool_calls", kept[0])
+
+    def test_genuinely_unfoldable_trailing_tool_run_returns_none(self):
+        # Only the system message precedes the tool pair: the sole earlier
+        # candidate (boundary 1) would fold nothing, and every other
+        # boundary splits the pair, so there is nothing safe to fold.
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "assistant", "content": "",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "run_bash", "arguments": "{}"}}]},
+            *[{"role": "tool", "tool_call_id": "c%d" % i, "content": "exit 0"}
+              for i in range(1, 9)],
+        ]
+        self.assertIsNone(context.fold_boundary(messages))
 
 
 class CompactTests(unittest.TestCase):
@@ -131,6 +190,18 @@ class CompactTests(unittest.TestCase):
             messages, ScriptedModel([ModelError("boom")]), context.Accounting())
         self.assertIsNone(event)
         self.assertEqual(new_messages, messages)
+
+    def test_compaction_folds_before_a_trailing_tool_run(self):
+        messages = padded(conversation_with_trailing_tool_run())
+        new_messages, event = context.compact(
+            messages, ScriptedModel([assistant("handover notes")]), context.Accounting())
+        self.assertIsNotNone(event)
+        self.assertEqual(event["folded"], [1, 2, 3])
+        self.assertEqual(new_messages[0], messages[0])
+        self.assertIn("handover notes", new_messages[1]["content"])
+        self.assertEqual(new_messages[2:], messages[4:])
+        self.assertIn("tool_calls", new_messages[2])
+        self.assertLess(event["tokens_after"], event["tokens_before"])
 
     def test_compaction_keeps_a_tool_pair_whole(self):
         messages = conversation_with_a_tool_pair()
