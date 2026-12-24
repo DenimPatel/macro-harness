@@ -26,6 +26,22 @@ class FakeResponse:
         return iter([(line + "\n").encode() for line in self._lines])
 
 
+class FakeBlockingResponse:
+    """Enough of an HTTP response for the blocking path."""
+
+    def __init__(self, payload):
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def read(self):
+        return self._payload
+
+
 class RetryTests(unittest.TestCase):
     def test_retryable_errors_are_retried(self):
         attempts = []
@@ -185,6 +201,30 @@ class AssembleTests(unittest.TestCase):
             [{"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}])
         self.assertEqual(usage["prompt_tokens"], 5)
 
+    def test_non_dict_chunks_are_skipped(self):
+        chunks = [["not", "a", "dict"], "nope", 42, None,
+                  {"choices": [{"delta": {"content": "ok"}}]}]
+        message, _usage = model_mod.assemble_message(chunks)
+        self.assertEqual(message["content"], "ok")
+
+    def test_content_list_is_joined_into_text(self):
+        chunks = [{"choices": [{"delta": {"content": ["Hel", "lo"]}}]},
+                  {"choices": [{"delta": {"content": [
+                      {"type": "text", "text": "!"}, {"type": "text", "text": "?"}]}}]}]
+        message, _usage = model_mod.assemble_message(chunks)
+        self.assertEqual(message["content"], "Hello!?")
+
+    def test_non_list_tool_calls_raises_model_error(self):
+        chunks = [{"choices": [{"delta": {"tool_calls": {"index": 0}}}]}]
+        with self.assertRaises(ModelError):
+            model_mod.assemble_message(chunks)
+
+    def test_no_valid_chunks_raises_model_error(self):
+        with self.assertRaises(ModelError):
+            model_mod.assemble_message([])
+        with self.assertRaises(ModelError):
+            model_mod.assemble_message([["garbage"], "garbage"])
+
     def test_on_text_sees_every_delta(self):
         seen = []
         model_mod.assemble_message(
@@ -219,6 +259,93 @@ class StreamTests(unittest.TestCase):
         ])
         completion = client.complete([{"role": "user", "content": "x"}], [])
         self.assertEqual(completion.message["content"], "ok")
+
+
+    def _stream_client(self, lines):
+        client = Model("http://example.invalid", "m", "k", stream=True, max_retries=0)
+        client._open = lambda *_args: FakeResponse(lines)
+        return client
+
+    def test_non_dict_json_chunk_is_skipped_in_stream(self):
+        client = self._stream_client([
+            "data: [1, 2, 3]",
+            'data: "just a string"',
+            'data: {"choices":[{"delta":{"content":"ok"}}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "ok")
+
+    def test_stream_content_list_is_joined_into_text(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"content":[{"type":"text","text":"hi"}]}}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "hi")
+
+    def test_stream_non_list_tool_calls_raises_model_error(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"tool_calls":"nope"}}]}',
+            "data: [DONE]",
+        ])
+        with self.assertRaises(ModelError):
+            client.complete([{"role": "user", "content": "x"}], [])
+
+    def test_garbage_only_stream_raises_retryable_model_error(self):
+        client = self._stream_client([
+            "data: not json at all",
+            "this is not even sse",
+            "data: [DONE]",
+        ])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertTrue(caught.exception.retryable)
+
+    def test_empty_stream_raises_retryable_model_error(self):
+        client = self._stream_client([])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertTrue(caught.exception.retryable)
+
+    def test_done_only_stream_raises_retryable_model_error(self):
+        client = self._stream_client(["data: [DONE]"])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertTrue(caught.exception.retryable)
+
+    def test_truncated_stream_without_done_raises_model_error(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"content":"partial"}}]}',
+        ])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        # Text was already emitted, so retrying would duplicate it.
+        self.assertFalse(caught.exception.retryable)
+
+
+class BlockingTests(unittest.TestCase):
+    def _blocking_client(self, payload):
+        import json as json_module
+        client = Model("http://example.invalid", "m", "k", stream=False, max_retries=0)
+        client._open = lambda *_args: FakeBlockingResponse(
+            json_module.dumps(payload).encode())
+        return client
+
+    def test_blocking_without_message_raises_model_error(self):
+        client = self._blocking_client({"choices": [{"finish_reason": "stop"}]})
+        with self.assertRaises(ModelError):
+            client.complete([{"role": "user", "content": "x"}], [])
+
+    def test_blocking_non_dict_payload_raises_model_error(self):
+        client = self._blocking_client([1, 2, 3])
+        with self.assertRaises(ModelError):
+            client.complete([{"role": "user", "content": "x"}], [])
+
+    def test_blocking_non_dict_choice_raises_model_error(self):
+        client = self._blocking_client({"choices": ["nope"]})
+        with self.assertRaises(ModelError):
+            client.complete([{"role": "user", "content": "x"}], [])
 
 
 class BodyTests(unittest.TestCase):

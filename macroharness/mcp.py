@@ -16,6 +16,7 @@ import subprocess
 import threading
 import time
 
+from .permissions import PolicyError
 from .tools import Tool
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -219,8 +220,24 @@ def _as_tool(server, spec):
 
 def load_servers(registry, config, root, out=print, attempts=2):
     """Start every configured server and register its tools. Fail soft."""
+    # Issue #11: the top-level shape is a startup error (PolicyError);
+    # a single bad server spec below stays fail-soft.
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise PolicyError(
+            "mcp config must be an object, got %s" % type(config).__name__)
+    servers = config.get("servers", {})
+    if not isinstance(servers, dict):
+        raise PolicyError(
+            "mcp config 'servers' must be an object, got %s"
+            % type(servers).__name__)
     opened = []
-    for name, spec in (config or {}).get("servers", {}).items():
+    for name, spec in servers.items():
+        if not isinstance(spec, dict):
+            out("mcp: %s unavailable: server spec must be an object, got %r"
+                % (name, spec))
+            continue
         tools = None
         for attempt in range(1, attempts + 1):
             server = McpServer(name, spec, root)

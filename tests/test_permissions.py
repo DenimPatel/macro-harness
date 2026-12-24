@@ -239,6 +239,53 @@ class LoadTests(unittest.TestCase):
             with self.assertRaises(PolicyError):
                 permissions.load_policy(path)
 
+    def test_env_allow_string_fails_closed(self):
+        # Issue #11: a bare string was iterated per character.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": [],
+                "env_allow": "DEEPSEEK_API_KEY"})
+            with self.assertRaises(PolicyError) as caught:
+                permissions.load_policy(path)
+            self.assertIn(path, str(caught.exception))
+            self.assertIn("env_allow", str(caught.exception))
+
+    def test_env_allow_non_string_entry_fails_closed(self):
+        # Issue #11: [123] crashed later with a TypeError in tools.py.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": [],
+                "env_allow": [123]})
+            with self.assertRaises(PolicyError) as caught:
+                permissions.load_policy(path)
+            self.assertIn(path, str(caught.exception))
+            self.assertIn("env_allow", str(caught.exception))
+
+    def test_env_allow_valid_list_loads(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": [],
+                "env_allow": ["DEEPSEEK_API_KEY"]})
+            self.assertEqual(permissions.load_policy(path)["env_allow"],
+                             ["DEEPSEEK_API_KEY"])
+
+    def test_unsupported_version_fails_closed(self):
+        # Issue #11: version other than 1 must be rejected, naming file.
+        for bad in (2, "1", 1.0, True, None):
+            with tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, "policy.json")
+                permissions.write_policy(path, {"version": bad, "rules": []})
+                with self.assertRaises(PolicyError) as caught:
+                    permissions.load_policy(path)
+                self.assertIn(path, str(caught.exception))
+                self.assertIn("version", str(caught.exception))
+
+    def test_missing_version_is_backward_compatible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"rules": []})
+            self.assertEqual(permissions.load_policy(path)["rules"], [])
+
     def test_ensure_policy_writes_the_default_once(self):
         with tempfile.TemporaryDirectory() as directory:
             path = permissions.ensure_policy(directory)
@@ -264,6 +311,43 @@ class LoadTests(unittest.TestCase):
     def test_trust_policy_refuses_when_there_is_nobody_to_ask(self):
         with tempfile.TemporaryDirectory() as directory:
             path = permissions.ensure_policy(directory)
+            with self.assertRaises(PolicyError):
+                permissions.trust_policy(directory, path, interactive=False,
+                                         out=lambda _: None)
+
+    def test_trust_policy_treats_non_object_trusted_file_as_untrusted(self):
+        for content in ("[]", '"x"', "123", "null"):
+            with self.subTest(content=content):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = permissions.ensure_policy(directory)
+                    with open(os.path.join(directory, "trusted.json"), "w") as handle:
+                        handle.write(content)
+                    # Non-interactive: refuses, never AttributeError.
+                    with self.assertRaises(PolicyError):
+                        permissions.trust_policy(directory, path, interactive=False,
+                                                 out=lambda _: None)
+                    # Interactive: reprompts, and accepting rewrites trusted.json
+                    # as an object that is honoured on the next call.
+                    asks = []
+
+                    def prompt(_question):
+                        asks.append(1)
+                        return True
+
+                    permissions.trust_policy(directory, path, prompt_fn=prompt,
+                                             out=lambda _: None)
+                    self.assertEqual(len(asks), 1)
+                    permissions.trust_policy(directory, path, prompt_fn=prompt,
+                                             out=lambda _: None)
+                    self.assertEqual(len(asks), 1)
+
+    def test_trust_policy_validates_policy_even_when_digest_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": [
+                {"tool": "*", "arg": "*", "verb": "maybe"}]})
+            with open(os.path.join(directory, "trusted.json"), "w") as handle:
+                json.dump({"policy_sha256": permissions.policy_digest(path)}, handle)
             with self.assertRaises(PolicyError):
                 permissions.trust_policy(directory, path, interactive=False,
                                          out=lambda _: None)

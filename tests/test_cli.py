@@ -1,5 +1,6 @@
 """The CLI surface: wiring a workspace, the API key check, and the REPL."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -62,6 +63,44 @@ class BuildTests(unittest.TestCase):
             cli.build(self.args("--non-interactive"),
                       model=ScriptedModel([assistant("hi")]), out=Collector())
         self.assertIn("not trusted", str(caught.exception))
+
+    def test_load_mcp_config_rejects_non_object_top_level(self):
+        # Issue #11: top-level non-object must raise PolicyError.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mcp.json")
+            with open(path, "w") as handle:
+                json.dump([], handle)
+            with self.assertRaises(PolicyError) as caught:
+                cli.load_mcp_config(path)
+            self.assertIn(path, str(caught.exception))
+
+    def test_load_mcp_config_rejects_non_object_servers(self):
+        # Issue #11: {"servers": []} must raise PolicyError, not crash.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mcp.json")
+            with open(path, "w") as handle:
+                json.dump({"servers": []}, handle)
+            with self.assertRaises(PolicyError) as caught:
+                cli.load_mcp_config(path)
+            self.assertIn(path, str(caught.exception))
+            self.assertIn("servers", str(caught.exception))
+
+    def test_load_mcp_config_accepts_valid_shape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "mcp.json")
+            with open(path, "w") as handle:
+                json.dump({"servers": {}}, handle)
+            self.assertEqual(cli.load_mcp_config(path), {"servers": {}})
+
+    def test_build_rejects_bad_env_allow_policy(self):
+        # Issue #11 end-to-end: bad env_allow in policy.json fails build.
+        state = os.path.join(self.root, ".macroharness")
+        os.makedirs(state, exist_ok=True)
+        with open(os.path.join(state, "policy.json"), "w") as handle:
+            json.dump({"version": 1, "rules": [],
+                       "env_allow": "DEEPSEEK_API_KEY"}, handle)
+        with self.assertRaises(PolicyError):
+            self.build()
 
     def test_resume_of_an_unknown_session_is_an_error(self):
         with self.assertRaises(PolicyError):

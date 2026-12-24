@@ -55,9 +55,17 @@ def load_mcp_config(path):
         return mcp.default_config()
     try:
         with open(path, "r", encoding="utf-8") as handle:
-            return json.load(handle)
+            data = json.load(handle)
     except (OSError, json.JSONDecodeError) as error:
         raise PolicyError("cannot read %s: %s" % (path, error))
+    # Issue #11: reject a non-object top level / non-object 'servers'
+    # here, naming the file, instead of crashing later in load_servers.
+    if not isinstance(data, dict):
+        raise PolicyError("%s must contain a JSON object" % path)
+    if "servers" in data and not isinstance(data["servers"], dict):
+        raise PolicyError(
+            "%s has invalid 'servers': must be an object" % path)
+    return data
 
 
 def stream_writer():

@@ -6,7 +6,10 @@ import tempfile
 import time
 import unittest
 
+from macroharness import mcp as mcp_mod
 from macroharness.mcp import McpError, McpServer
+from macroharness.permissions import PolicyError
+from macroharness.tools import Registry
 from tests.fake_model import assistant, build_harness, call
 
 FAKE_SERVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_mcp_server.py")
@@ -73,6 +76,33 @@ class McpTests(unittest.TestCase):
             self.root, [assistant("still here")], mcp_config=config)
 
         self.assertIn("unavailable", out.text)
+        self.assertEqual(harness.run_user_turn("hi"), "still here")
+
+    def test_load_servers_rejects_non_object_top_level(self):
+        # Issue #11: {"servers": []} crashed with AttributeError.
+        for bad in ([], "x", 42):
+            with self.assertRaises(PolicyError):
+                mcp_mod.load_servers(Registry(), bad, self.root,
+                                     out=lambda _: None)
+
+    def test_load_servers_rejects_non_object_servers(self):
+        for bad in ({"servers": []}, {"servers": "x"}, {"servers": None}):
+            with self.assertRaises(PolicyError):
+                mcp_mod.load_servers(Registry(), bad, self.root,
+                                     out=lambda _: None)
+
+    def test_non_dict_server_spec_is_fail_soft(self):
+        # Issue #11 criterion 3: one bad spec must not stop the rest.
+        config = {"servers": {
+            "bad": "not-a-dict",
+            "fake": {"command": sys.executable, "args": [FAKE_SERVER]},
+        }}
+        harness, _model, out = build_harness(
+            self.root, [assistant("still here")], mcp_config=config)
+        self.addCleanup(harness.close)
+        self.assertIn("bad unavailable", out.text)
+        self.assertIn("fake -> 1 tool(s)", out.text)
+        self.assertIsNotNone(harness.registry.get("fake__echo"))
         self.assertEqual(harness.run_user_turn("hi"), "still here")
 
     def test_stderr_flood_does_not_deadlock_and_tail_is_bounded(self):
