@@ -63,7 +63,7 @@ class Harness:
         self.on_text = on_text
         self.depth = depth
         self.mcp_servers = []
-        self.sub_count = 0
+        self.sub_count = getattr(session, "sub_count", 0) or 0
         self.last_reply = ""
         self.last_steps = 0
         self.last_turn_tokens = 0
@@ -262,6 +262,8 @@ class Harness:
 
     def spawn_subagent(self, prompt):
         """One nested loop with a fresh message list. Depth is capped at 1."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            return "error: prompt must be a non-empty string"
         if self.depth >= 1:
             return "error: subagents cannot spawn subagents"
         self.sub_count += 1

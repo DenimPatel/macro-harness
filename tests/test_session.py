@@ -117,6 +117,18 @@ class SessionTests(unittest.TestCase):
         Session.at(self.sessions, "20260303-000000-b.sub-1").append({"t": "user", "text": "c"})
         self.assertEqual(Session.resume(self.sessions, "latest").id, "20260202-000000-b")
 
+    def test_resume_restores_subagent_count(self):
+        parent = Session.at(self.sessions, "20260101-000000-a")
+        parent.append({"t": "user", "text": "a"})
+        Session.at(self.sessions, "20260101-000000-a.sub-1").append({"t": "user", "text": "first"})
+        Session.at(self.sessions, "20260101-000000-a.sub-2").append({"t": "user", "text": "second"})
+        Session.at(self.sessions, "20260101-000000-other.sub-9").append({"t": "user", "text": "other"})
+        resumed = Session.resume(self.sessions, "20260101-000000-a")
+        self.assertEqual(resumed.sub_count, 2)
+        self.assertEqual(Session.resume(self.sessions, "latest").sub_count, 2)
+        fresh = Session.create(self.sessions, "brand new")
+        self.assertEqual(fresh.sub_count, 0)
+
     def test_resume_by_id(self):
         Session.at(self.sessions, "20260202-000000-b").append({"t": "user", "text": "b"})
         self.assertEqual(Session.resume(self.sessions, "20260202-000000-b").id,

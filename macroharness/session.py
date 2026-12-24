@@ -35,12 +35,34 @@ def _validate_session_id(sessions_dir, session_id):
             "no session %r in %s" % (session_id, sessions_dir))
 
 
+def _count_subagents(sessions_dir, session_id):
+    """How many ``<session_id>.sub-N.jsonl`` logs already exist on disk.
+
+    Resume must continue numbering after them, otherwise a new subagent
+    reuses ``.sub-1`` and appends into the previous subagent's log.
+    """
+    prefix = session_id + ".sub-"
+    count = 0
+    try:
+        entries = os.listdir(sessions_dir)
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.startswith(prefix) or not entry.endswith(".jsonl"):
+            continue
+        suffix = entry[len(prefix):-len(".jsonl")]
+        if suffix.isdigit():
+            count = max(count, int(suffix))
+    return count
+
+
 class Session:
     """One append-only JSONL file. Writing is the only mutation."""
 
     def __init__(self, path):
         self.path = path
         self.id = os.path.splitext(os.path.basename(path))[0]
+        self.sub_count = 0
 
     @classmethod
     def create(cls, sessions_dir, label=""):
@@ -64,12 +86,16 @@ class Session:
             ) if os.path.isdir(sessions_dir) else []
             if not candidates:
                 raise FileNotFoundError("no sessions in %s" % sessions_dir)
-            return cls(os.path.join(sessions_dir, candidates[-1]))
+            session = cls(os.path.join(sessions_dir, candidates[-1]))
+            session.sub_count = _count_subagents(sessions_dir, session.id)
+            return session
         _validate_session_id(sessions_dir, session_id)
         path = os.path.join(sessions_dir, session_id + ".jsonl")
         if not os.path.exists(path):
             raise FileNotFoundError("no session %r in %s" % (session_id, sessions_dir))
-        return cls(path)
+        session = cls(path)
+        session.sub_count = _count_subagents(sessions_dir, session.id)
+        return session
 
     def append(self, event):
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)

@@ -4,7 +4,10 @@ import os
 import tempfile
 import unittest
 
-from tests.fake_model import assistant, build_harness, call
+from macroharness import context, session as session_mod, tools as tools_mod
+from macroharness.loop import Harness
+from macroharness.subagents import task_tool
+from tests.fake_model import Collector, ScriptedModel, assistant, build_harness, call
 
 
 class SubagentTests(unittest.TestCase):
@@ -133,6 +136,76 @@ class SubagentTests(unittest.TestCase):
         harness.run_user_turn("delegate")
 
         self.assertIn("reached 1 tool rounds", harness.messages[3]["content"])
+
+    def test_empty_prompt_is_a_clean_error_without_side_effects(self):
+        harness, _model, _out = build_harness(self.root, [])
+        for prompt in ("", "   \n", None, 123):
+            with self.subTest(prompt=repr(prompt)):
+                before = sorted(os.listdir(harness.sessions_dir))
+                result = harness.spawn_subagent(prompt)
+                self.assertTrue(result.startswith("error:"), result)
+                self.assertIn("prompt", result)
+                self.assertEqual(harness.sub_count, 0)
+                self.assertEqual(sorted(os.listdir(harness.sessions_dir)), before)
+                self.assertFalse(os.path.exists(os.path.join(
+                    harness.sessions_dir, harness.session.id + ".sub-1.jsonl")))
+
+    def test_task_tool_with_empty_prompt_returns_error_result(self):
+        replies = [
+            assistant(tool_calls=[call("task", {"prompt": ""})]),
+            assistant("done"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies)
+        reply = harness.run_user_turn("delegate")
+        self.assertEqual(reply, "done")
+        content = harness.messages[3]["content"]
+        self.assertTrue(content.startswith("error:"), content)
+        self.assertIn("prompt", content)
+        self.assertEqual(harness.sub_count, 0)
+        self.assertFalse(os.path.exists(os.path.join(
+            harness.sessions_dir, harness.session.id + ".sub-1.jsonl")))
+
+    def test_resumed_session_new_subagent_gets_a_distinct_log(self):
+        replies = [
+            assistant(tool_calls=[call("task", {"prompt": "first task"})]),
+            assistant("first-answer"),
+            assistant("done1"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies)
+        harness.run_user_turn("delegate first")
+        session_id = harness.session.id
+        sessions_dir = harness.sessions_dir
+        first_path = os.path.join(sessions_dir, session_id + ".sub-1.jsonl")
+        self.assertTrue(os.path.exists(first_path))
+
+        # Resume the same parent session in a fresh harness (as --resume does).
+        replies2 = [
+            assistant(tool_calls=[call("task", {"prompt": "second task"})]),
+            assistant("second-answer"),
+            assistant("done2"),
+        ]
+        resumed_session = session_mod.Session.resume(sessions_dir, session_id)
+        registry = tools_mod.default_registry(tools_mod.Containment(self.root))
+        resumed = Harness(
+            model=ScriptedModel(replies2), registry=registry,
+            permissions=harness.permissions, session=resumed_session,
+            accounting=context.Accounting(model_name="scripted"), root=self.root,
+            sessions_dir=sessions_dir, out=Collector(), on_text=None)
+        registry.register(task_tool(resumed.spawn_subagent))
+
+        reply = resumed.run_user_turn("delegate second")
+        self.assertEqual(reply, "done2")
+        second_path = os.path.join(sessions_dir, session_id + ".sub-2.jsonl")
+        self.assertTrue(os.path.exists(second_path), os.listdir(sessions_dir))
+        with open(first_path) as handle:
+            first_log = handle.read()
+        with open(second_path) as handle:
+            second_log = handle.read()
+        self.assertIn("first task", first_log)
+        self.assertNotIn("second task", first_log)
+        self.assertIn("second task", second_log)
+        self.assertNotIn("first task", second_log)
+        self.assertEqual(resumed.sub_count, 2)
 
 
 if __name__ == "__main__":

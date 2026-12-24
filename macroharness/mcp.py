@@ -69,8 +69,21 @@ class McpServer:
             "clientInfo": {"name": "macro-harness", "version": "0.1.0"},
         })
         self._notify("notifications/initialized", {})
-        result = self._request("tools/list", {}) or {}
-        return result.get("tools") or []
+        # Issue #12: follow tools/list pagination until no nextCursor.
+        tools = []
+        cursor = None
+        seen_cursors = set()
+        while True:
+            params = {} if cursor is None else {"cursor": cursor}
+            result = self._request("tools/list", params) or {}
+            if not isinstance(result, dict):
+                break
+            tools.extend(result.get("tools") or [])
+            cursor = result.get("nextCursor")
+            if not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+        return tools
 
     def _read_stdout(self):
         try:
@@ -79,9 +92,14 @@ class McpServer:
                 if not line:
                     continue
                 try:
-                    self._inbox.put(json.loads(line))
+                    message = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                # Issue #12: non-object lines (e.g. [1,2,3]) are not
+                # JSON-RPC messages; ignore them instead of crashing.
+                if not isinstance(message, dict):
+                    continue
+                self._inbox.put(message)
         except (OSError, ValueError):
             pass
         finally:
@@ -151,10 +169,14 @@ class McpServer:
                         except queue.Empty:
                             raise McpError(self._gone_message(
                                 "while waiting for %s" % method))
+                        if not isinstance(message, dict):
+                            continue
                         if message.get("id") == request_id:
                             break
                     else:
                         continue
+                if not isinstance(message, dict):
+                    continue  # non-object line; not a JSON-RPC message
                 if message.get("id") != request_id:
                     continue  # a notification or a stale reply
                 if message.get("error"):

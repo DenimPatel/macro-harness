@@ -130,6 +130,32 @@ class McpTests(unittest.TestCase):
         self.assertNotIn("timed out", message)
         self.assertTrue("exit" in message or "eof" in message, message)
 
+
+    def test_tools_list_pagination_registers_all_pages(self):
+        # Issue #12 criterion 1: follow nextCursor until exhausted.
+        server = McpServer("srv", fake_server_config("paged"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        tools = server.start()
+        self.assertEqual([t["name"] for t in tools], ["t1", "t2"])
+
+    def test_tools_list_pagination_registers_via_harness(self):
+        config = {"servers": {"srv": fake_server_config("paged")}}
+        harness, _model, out = build_harness(
+            self.root, [assistant("hi")], mcp_config=config)
+        self.addCleanup(harness.close)
+        self.assertIsNotNone(harness.registry.get("srv__t1"))
+        self.assertIsNotNone(harness.registry.get("srv__t2"))
+        self.assertIn("srv -> 2 tool(s)", out.text)
+
+    def test_non_object_lines_are_ignored(self):
+        # Issue #12 criterion 2: [1,2,3] (and other non-dict JSON) before
+        # the reply must not crash initialization.
+        server = McpServer("srv", fake_server_config("listline"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        tools = server.start()
+        self.assertEqual([t["name"] for t in tools], ["echo"])
+        self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
+
     def test_no_leaked_process_after_close(self):
         server = McpServer("flood", fake_server_config("flood"), self.root, timeout=5)
         server.start()
