@@ -304,5 +304,35 @@ class Issue44Tests(unittest.TestCase):
                 close.assert_called_once_with()
 
 
+class Issue47Tests(unittest.TestCase):
+    """Issue #47: /help, unknown-command guidance, and the banner list."""
+
+    ALL_COMMANDS = ("/compact", "/tokens", "/session", "/rules",
+                    "/exit", "/quit", "/help")
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = os.path.realpath(self.directory.name)
+
+    def test_help_prints_all_meta_commands_including_quit(self):
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+        self.assertFalse(cli.meta(harness, "/help", out))
+        self.assertNotIn("unknown command", out.text)
+        for command in self.ALL_COMMANDS:
+            self.assertIn(command, out.text)
+
+    def test_unknown_command_prints_valid_list(self):
+        harness, _model, out = build_harness(self.root, [assistant("hi")])
+        self.assertFalse(cli.meta(harness, "/nonsense", out))
+        self.assertIn("unknown command /nonsense", out.text)
+        for command in self.ALL_COMMANDS:
+            self.assertIn(command, out.text)
+
+    def test_banner_includes_quit_and_help(self):
+        for command in self.ALL_COMMANDS:
+            self.assertIn(command, cli.BANNER)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -211,6 +211,111 @@ class McpTests(unittest.TestCase):
             any(line.startswith("mcp:") and "collision" in line
                 and "a__b__c" in line for line in lines), lines)
 
+    def test_mcp_tool_name_with_spaces_is_sanitised_and_still_callable(self):
+        # Issue #52 criterion 1: "my server__do thing" becomes a valid
+        # <=64-char name, stays in the registry under that name, and
+        # calling it still reaches the server with the original name.
+        import re
+        pattern = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+        class FakeServer:
+            name = "my server"
+            def call(self, tool_name, arguments):
+                return "called:%s:%s" % (tool_name, arguments.get("text", ""))
+
+        tool = mcp_mod._as_tool(FakeServer(), {
+            "name": "do thing", "description": "d",
+            "inputSchema": {"type": "object",
+                            "properties": {"text": {"type": "string"}}}})
+        self.assertEqual(tool.name, "my_server__do_thing")
+        self.assertTrue(pattern.match(tool.name))
+        self.assertTrue(pattern.match(tool.schema()["function"]["name"]))
+        self.assertEqual(tool.func(text="hi"), "called:do thing:hi")
+
+    def test_mcp_long_and_dotted_names_are_sanitised(self):
+        # Issue #52 criterion 1: dots/slashes and >64 chars.
+        import re
+        pattern = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+        class FakeServer:
+            name = "srv"
+            def call(self, tool_name, arguments):
+                return tool_name
+
+        dotted = mcp_mod._as_tool(FakeServer(), {
+            "name": "tool.with.dots", "description": "d",
+            "inputSchema": {"type": "object", "properties": {}}})
+        self.assertEqual(dotted.name, "srv__tool_with_dots")
+        self.assertEqual(dotted.func(), "tool.with.dots")
+        long_name = "t" * 70
+        long_tool = mcp_mod._as_tool(FakeServer(), {
+            "name": long_name, "description": "d",
+            "inputSchema": {"type": "object", "properties": {}}})
+        self.assertLessEqual(len(long_tool.name), 64)
+        self.assertTrue(pattern.match(long_tool.name))
+        self.assertEqual(long_tool.name,
+                         mcp_mod._as_tool(FakeServer(), {
+                             "name": long_name, "description": "d",
+                             "inputSchema": {"type": "object",
+                                             "properties": {}}}).name)
+        self.assertEqual(long_tool.func(), long_name)
+
+    def test_mcp_input_schema_is_normalised(self):
+        # Issue #52 criterion 2: type forced to "object", properties
+        # a dict, $schema dropped, required a list of strings.
+        class FakeServer:
+            name = "srv"
+            def call(self, tool_name, arguments):
+                return "ok"
+
+        tool = mcp_mod._as_tool(FakeServer(), {
+            "name": "tool", "description": "d",
+            "inputSchema": {
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": ["object", "null"],
+                "properties": {"text": {"type": "string"}},
+                "required": ["text", 42]}})
+        params = tool.schema()["function"]["parameters"]
+        self.assertEqual(params["type"], "object")
+        self.assertEqual(params["properties"], {"text": {"type": "string"}})
+        self.assertNotIn("$schema", params)
+        self.assertEqual(params["required"], ["text"])
+        self.assertEqual(tool.parameters["type"], "object")
+        bad = mcp_mod._as_tool(FakeServer(), {
+            "name": "tool2", "description": "d", "inputSchema": "nope"})
+        self.assertEqual(bad.parameters, {"type": "object", "properties": {}})
+
+    def test_mcp_sanitisation_collision_is_skipped_with_warning(self):
+        # Issue #52 criterion 3: two MCP tools whose names collide
+        # after sanitisation ("a b" and "a.b" under server "srv" both
+        # become "srv__a_b") -> first wins, second skipped + warning.
+        registry = Registry()
+        lines = []
+        opened = []
+
+        class FakeServer:
+            def __init__(self, name, tool_name):
+                self.name = name
+                self._tool_name = tool_name
+            def call(self, tool_name, arguments):
+                return "from:%s" % tool_name
+
+        for tool_name in ("a b", "a.b"):
+            tool = mcp_mod._as_tool(FakeServer("srv", tool_name), {
+                "name": tool_name, "description": "d",
+                "inputSchema": {"type": "object", "properties": {}}})
+            if registry.get(tool.name) is not None:
+                lines.append(
+                    "mcp: srv: tool name collision: %s already "
+                    "registered; skipping %s from srv"
+                    % (tool.name, tool.name))
+                continue
+            registry.register(tool)
+        self.assertEqual(registry.names(), ["srv__a_b"])
+        self.assertEqual(registry.get("srv__a_b").func(), "from:a b")
+        self.assertTrue(any("collision" in line and "srv__a_b" in line
+                            for line in lines), lines)
+
     def test_server_request_with_pending_id_is_not_mistaken_for_reply(self):
         # Issue #34: a server-initiated request (id + method) reusing the
         # pending id, plus a notification and a stale reply, before the

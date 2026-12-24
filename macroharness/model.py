@@ -50,11 +50,32 @@ def sanitize_usage(usage):
     return usage
 
 
-class Completion:
-    """What a model call returns: the assistant message, verbatim, plus usage."""
+OUTPUT_ONLY_FIELDS = ("refusal", "reasoning_content")  # issue #53: never resent
 
-    def __init__(self, message, usage=None):
-        self.message = message
+def clean_assistant_message(message, finish_reason=None):
+    """Strip refusal/reasoning_content; refusal with no content becomes content (#53)."""
+    if not isinstance(message, dict):
+        return message
+    cleaned = dict(message)
+    refusal = cleaned.pop("refusal", None)
+    cleaned.pop("reasoning_content", None)
+    if isinstance(refusal, str) and refusal and not cleaned.get("content"):
+        cleaned["content"] = refusal
+    return cleaned
+
+
+def _raise_if_truncated_tool_calls(finish_reason, has_tool_calls):
+    """#53: length+tool_calls may be partial args; refuse, non-retryable."""
+    if finish_reason == "length" and has_tool_calls:
+        raise ModelError("model response truncated (finish_reason='length') with tool calls: refusing to execute possibly partial tool-call arguments (truncation)", retryable=False)
+
+
+class Completion:
+    """Assistant message (cleaned of output-only fields, #53) plus usage."""
+
+    def __init__(self, message, usage=None, finish_reason=None):
+        self.finish_reason = finish_reason
+        self.message = clean_assistant_message(message, finish_reason)
         self.usage = sanitize_usage(usage)
 
 
@@ -205,6 +226,8 @@ def assemble_message(chunks, on_text=None):
     usage = {}
     saw_valid = False
     emitted = False
+    finish_reason = None
+    refusal_parts = []
     for chunk in chunks:
         if not isinstance(chunk, dict):
             continue
@@ -231,6 +254,9 @@ def assemble_message(chunks, on_text=None):
             delta = choice.get("delta") or {}
             if not isinstance(delta, dict):
                 raise ModelError("model returned non-object delta: %r" % (delta,))
+            finish_reason = choice.get("finish_reason") or finish_reason
+            if isinstance(delta.get("refusal"), str) and delta["refusal"]:
+                refusal_parts.append(delta["refusal"])
             text = _delta_text(delta.get("content"))
             if text:
                 message["content"] += text
@@ -243,6 +269,12 @@ def assemble_message(chunks, on_text=None):
         raise ModelError("model returned no valid stream chunks", retryable=True)
     if calls:
         message["tool_calls"] = calls
+    _raise_if_truncated_tool_calls(finish_reason, bool(calls))
+    refusal_text = "".join(refusal_parts)
+    if refusal_text and not message["content"]:
+        message["content"] = refusal_text
+        if on_text is not None:
+            on_text(refusal_text)
     return message, usage
 
 
@@ -330,7 +362,9 @@ class Model:
         # raises ModelError here instead of a TypeError in the loop.
         message = dict(first["message"])
         message["content"] = _delta_text(message.get("content"))
-        return Completion(message, payload.get("usage"))
+        finish_reason = first.get("finish_reason")
+        _raise_if_truncated_tool_calls(finish_reason, bool(message.get("tool_calls")))
+        return Completion(message, payload.get("usage"), finish_reason=finish_reason)
 
     def _stream(self, messages, tools, on_text):
         message = {"role": "assistant", "content": ""}
@@ -339,6 +373,8 @@ class Model:
         emitted = False
         saw_valid = False
         saw_done = False
+        finish_reason = None
+        refusal_parts = []
         try:
             with self._open(messages, tools, True) as response:
                 for raw in response:
@@ -378,6 +414,9 @@ class Model:
                         if not isinstance(delta, dict):
                             raise ModelError(
                                 "model returned non-object delta: %r" % (delta,))
+                        finish_reason = choice.get("finish_reason") or finish_reason
+                        if isinstance(delta.get("refusal"), str) and delta["refusal"]:
+                            refusal_parts.append(delta["refusal"])
                         text = _delta_text(delta.get("content"))
                         if text:
                             message["content"] += text
@@ -403,4 +442,10 @@ class Model:
                              retryable=not emitted)
         if calls:
             message["tool_calls"] = calls
-        return Completion(message, usage)
+        _raise_if_truncated_tool_calls(finish_reason, bool(calls))
+        refusal_text = "".join(refusal_parts)
+        if refusal_text and not message["content"]:
+            message["content"] = refusal_text
+            if on_text is not None:
+                on_text(refusal_text)
+        return Completion(message, usage, finish_reason=finish_reason)

@@ -15,6 +15,7 @@ import os
 import time
 
 from . import context
+from .model import clean_assistant_message
 from .permissions import Permissions
 from .session import Session
 from .subagents import subagent_registry
@@ -112,7 +113,7 @@ class Harness:
 
             completion = self.model.complete(
                 self.messages, self.registry.schemas(), on_text=self.on_text)
-            message = completion.message
+            message = clean_assistant_message(completion.message, getattr(completion, "finish_reason", None))  # issue #53
             self.accounting.add(completion.usage, self.messages, message)
 
             # Invariant 1: append the assistant message verbatim.
@@ -361,45 +362,46 @@ class Harness:
             return "error: prompt must be a non-empty string"
         if self.depth >= 1:
             return "error: subagents cannot spawn subagents"
+        try:
+            sub_session = Session.at(self.sessions_dir, "%s.sub-%d" % (self.session.id, self.sub_count + 1))
+            # Same rules, but nobody is there to answer a prompt, so ask is a deny.
+            sub_permissions = Permissions(
+                self.permissions.policy, self.permissions.path,
+                state_dir=self.permissions.state_dir, interactive=False,
+                out=self.permissions.out)
+            # Bound at depth 1: this spawner always refuses, so a `task` call
+            # from inside the subagent gets the depth error and spawns nothing.
+            def sub_spawn(_prompt):
+                return "error: subagents cannot spawn subagents"
+            # The subagent must not share the parent registry: its `task` tool
+            # closes over this (depth-0) spawner, so a nested `task` call would
+            # spawn a sub-subagent. Give it a copy whose `task` is bound to the
+            # depth-1 spawner, which refuses; all other tools stay shared.
+            sub_registry = subagent_registry(self.registry, sub_spawn)
+            sub = Harness(
+                model=self.model,
+                registry=sub_registry,
+                permissions=sub_permissions,
+                session=sub_session,
+                accounting=self.accounting,  # shared: a subagent cannot outspend the parent
+                root=self.root,
+                system_prompt=SUBAGENT_SYSTEM_PROMPT,
+                max_steps=min(self.max_steps, SUBAGENT_MAX_STEPS),
+                budget=self.budget,
+                interactive=False,  # nobody to ask, so ask resolves to deny
+                sessions_dir=self.sessions_dir,
+                out=lambda _line: None,
+                on_text=None,
+                depth=self.depth + 1,
+            )
+            self.out("[subagent] %s" % prompt.strip().splitlines()[0][:100])
+            reply = sub.run_user_turn(prompt)
+        except Exception as error:  # #49: failure is a result, not a crash; no number consumed
+            return "error: subagent failed: %s: %s" % (type(error).__name__, error)
         self.sub_count += 1
-        sub_session = Session.at(
-            self.sessions_dir, "%s.sub-%d" % (self.session.id, self.sub_count))
-        # Same rules, but nobody is there to answer a prompt, so ask is a deny.
-        sub_permissions = Permissions(
-            self.permissions.policy, self.permissions.path,
-            state_dir=self.permissions.state_dir, interactive=False,
-            out=self.permissions.out)
-        # Bound at depth 1: this spawner always refuses, so a `task` call
-        # from inside the subagent gets the depth error and spawns nothing.
-        def sub_spawn(_prompt):
-            return "error: subagents cannot spawn subagents"
-        # The subagent must not share the parent registry: its `task` tool
-        # closes over this (depth-0) spawner, so a nested `task` call would
-        # spawn a sub-subagent. Give it a copy whose `task` is bound to the
-        # depth-1 spawner, which refuses; all other tools stay shared.
-        sub_registry = subagent_registry(self.registry, sub_spawn)
-        sub = Harness(
-            model=self.model,
-            registry=sub_registry,
-            permissions=sub_permissions,
-            session=sub_session,
-            accounting=self.accounting,  # shared: a subagent cannot outspend the parent
-            root=self.root,
-            system_prompt=SUBAGENT_SYSTEM_PROMPT,
-            max_steps=min(self.max_steps, SUBAGENT_MAX_STEPS),
-            budget=self.budget,
-            interactive=False,  # nobody to ask, so ask resolves to deny
-            sessions_dir=self.sessions_dir,
-            out=lambda _line: None,
-            on_text=None,
-            depth=self.depth + 1,
-        )
-        self.out("[subagent] %s" % prompt.strip().splitlines()[0][:100])
-        reply = sub.run_user_turn(prompt)
         self.out("[subagent] done: %d step(s), %d token(s)"
                  % (sub.last_steps, sub.last_turn_tokens))
-        return "%s\n\n(subagent: %d steps, %d tokens)" % (
-            reply, sub.last_steps, sub.last_turn_tokens)
+        return "%s\n\n(subagent: %d steps, %d tokens)" % (reply, sub.last_steps, sub.last_turn_tokens)
 
     # --- meta ---------------------------------------------------------------
 

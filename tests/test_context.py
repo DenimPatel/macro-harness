@@ -283,6 +283,47 @@ class CompactTests(unittest.TestCase):
         self.assertIsNone(event)
         self.assertEqual(messages, conversation())
 
+    def test_compaction_skipped_when_estimated_request_would_exceed_budget(self):
+        # Issue #48: total 99/100 passes the old `total >= budget` guard,
+        # but the summarizer request (the whole folded transcript) would
+        # spend far past the budget. Estimate it first and skip without
+        # calling the model at all.
+        messages = padded(conversation())
+        model = ScriptedModel(
+            [assistant("handover notes",
+                       usage={"prompt_tokens": 10000, "completion_tokens": 0})])
+        accounting = context.Accounting()
+        accounting.prompt_tokens = 99
+
+        new_messages, event = context.compact(
+            messages, model, accounting, budget=100)
+
+        self.assertIsNone(event)
+        self.assertEqual(new_messages, messages)
+        self.assertEqual(model.requests, [])
+        self.assertEqual(accounting.calls, 0)
+        self.assertEqual(accounting.total, 99)
+
+    def test_compaction_folds_when_estimated_request_fits_budget(self):
+        # Issue #48: the estimate must not over-block. When
+        # total + estimate == budget (not >), compaction still folds.
+        messages = padded(conversation())
+        folded = messages[1:context.fold_boundary(messages)]
+        request = [
+            {"role": "system", "content": context.SUMMARY_PROMPT},
+            {"role": "user", "content": context.render(folded)},
+        ]
+        budget = context.estimate_tokens(request)
+        model = ScriptedModel([assistant("handover notes")])
+        accounting = context.Accounting()
+
+        new_messages, event = context.compact(
+            messages, model, accounting, budget=budget)
+
+        self.assertIsNotNone(event)
+        self.assertEqual(event["folded"], [1, 2])
+        self.assertEqual(len(model.requests), 1)
+
     def test_replaying_a_compaction_reproduces_the_live_list(self):
         messages = padded(conversation())
         model = ScriptedModel([assistant("handover notes")])

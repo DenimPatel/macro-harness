@@ -65,15 +65,15 @@ estimated cost: $0.0012
 
 | Module | Lines | What it owns |
 |---|---|---|
-| `__main__.py` | ~237 | flags, the REPL, the one-shot `mh` entry point, `/compact /tokens /session /rules /exit /quit`, wiring |
-| `loop.py` | ~371 | the two loops, invariants, parallel dispatch, subagent spawning |
-| `model.py` | ~406 | one POST or one SSE stream, retries, usage |
-| `session.py` | ~188 | the append-only JSONL log, and the replay that reads it |
-| `context.py` | ~237 | token accounting, cost, `fold_boundary`, compaction |
-| `tools.py` | ~381 | the registry, read/write/edit/bash, truncation, containment |
+| `__main__.py` | ~252 | flags, the REPL, the one-shot `mh` entry point, `/compact /tokens /session /rules /exit /quit`, wiring |
+| `loop.py` | ~413 | the two loops, invariants, parallel dispatch, subagent spawning |
+| `model.py` | ~451 | one POST or one SSE stream, retries, usage |
+| `session.py` | ~222 | the append-only JSONL log, and the replay that reads it |
+| `context.py` | ~250 | token accounting, cost, `fold_boundary`, compaction |
+| `tools.py` | ~467 | the registry, read/write/edit/bash, truncation, containment |
 | `permissions.py` | ~479 | policy file, rule matching, the three-way prompt, rule derivation |
-| `subagents.py` | ~51 | the `task` tool |
-| `mcp.py` | ~326 | stdio JSON-RPC client, `tools/list` and `tools/call` |
+| `subagents.py` | ~58 | the `task` tool |
+| `mcp.py` | ~365 | stdio JSON-RPC client, `tools/list` and `tools/call` |
 
 micro's split was one file because the loop is the whole idea. macro's split is
 one file per layer because the boundaries between layers are the whole idea.
@@ -271,14 +271,14 @@ including malformed tool calls, retryable errors and split SSE chunks.
 python3 -m unittest discover -s tests -t . -v
 ```
 
-297 tests cover: verbatim append and tool-call pairing, tool errors as results,
+328 tests cover: verbatim append and tool-call pairing, tool errors as results,
 the step cap, rule precedence, ask-to-deny without a human, always-allow
 persistence, workspace and symlink escapes, edit uniqueness, fold boundaries that
 never split a pair, compaction replay, resume, budget stops, parallel result
 ordering, subagent isolation and depth refusal, MCP discovery through the
 policy, and the one-shot `mh` invocation. `tests/fake_mcp_server.py` is a real
 MCP server over stdio. 8 more tests in `tests/test_readme.py`
-cover the README itself (305 total).
+cover the README itself (336 total).
 
 ## Live smoke checklist
 

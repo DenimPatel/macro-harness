@@ -15,8 +15,18 @@ DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-chat"
 STATE_DIR = ".macroharness"
 GITIGNORE = "sessions/\n"
+META_COMMANDS = ("/compact", "/tokens", "/session", "/rules",
+                 "/exit", "/quit", "/help")
 BANNER = ("macro-harness: the loop plus the layers. "
-          "/compact /tokens /session /rules /exit")
+          + " ".join(META_COMMANDS))
+HELP = ("commands:\n"
+        "  /compact  fold the old part of the context now\n"
+        "  /tokens   calls, token totals, and how close compaction is\n"
+        "  /session  session id, log path, message and subagent counts\n"
+        "  /rules    the live rule list, in evaluation order\n"
+        "  /exit     leave the REPL\n"
+        "  /quit     leave the REPL\n"
+        "  /help     show this list")
 
 
 def positive_int(value):
@@ -179,12 +189,15 @@ def meta(harness, line, out):
         out("file: %s" % harness.session.path)
         out("messages: %d" % len(harness.messages))
         out("subagents: %d" % harness.sub_count)
+    elif command == "/help":
+        out(HELP)
     elif command == "/rules":
         out("policy: %s" % harness.permissions.path)
         for rule in harness.permissions.rules:
             out("  %-5s %-30s %s" % (rule["verb"], rule["tool"], rule["arg"]))
     else:
         out("unknown command %s" % command)
+        out("valid commands: %s" % " ".join(META_COMMANDS))
     return False
 
 

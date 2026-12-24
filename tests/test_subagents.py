@@ -6,6 +6,7 @@ import unittest
 
 from macroharness import context, session as session_mod, tools as tools_mod
 from macroharness.loop import Harness
+from macroharness.model import ModelError
 from macroharness.subagents import task_tool
 from tests.fake_model import Collector, ScriptedModel, assistant, build_harness, call
 
@@ -206,6 +207,66 @@ class SubagentTests(unittest.TestCase):
         self.assertIn("second task", second_log)
         self.assertNotIn("first task", second_log)
         self.assertEqual(resumed.sub_count, 2)
+
+    def test_spawn_with_unwritable_sessions_dir_returns_error_and_keeps_numbering(self):
+        # Issue #49: Session.at/Harness construction failing (sessions_dir
+        # under a regular file) must return an error string, not raise,
+        # and must not consume a subagent number.
+        harness, _model, _out = build_harness(
+            self.root, [assistant("sub-answer")])
+        blocker = os.path.join(self.root, "blocker")
+        with open(blocker, "w") as handle:
+            handle.write("not a directory")
+        original_sessions_dir = harness.sessions_dir
+        harness.sessions_dir = os.path.join(blocker, "sessions")
+        try:
+            result = harness.spawn_subagent("go")
+        finally:
+            harness.sessions_dir = original_sessions_dir
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("subagent failed", result)
+        self.assertEqual(harness.sub_count, 0)
+        # A subsequent successful spawn uses the next number with no gap.
+        result = harness.spawn_subagent("go again")
+        self.assertIn("sub-answer", result)
+        self.assertEqual(harness.sub_count, 1)
+        self.assertTrue(os.path.exists(os.path.join(
+            harness.sessions_dir, harness.session.id + ".sub-1.jsonl")))
+        self.assertFalse(os.path.exists(os.path.join(
+            harness.sessions_dir, harness.session.id + ".sub-2.jsonl")))
+
+    def test_spawn_with_failing_model_returns_error_and_keeps_numbering(self):
+        # Issue #49: a direct spawn whose nested run raises (ModelError)
+        # returns an error string and does not count as a successful spawn.
+        replies = [ModelError("boom"), assistant("second-answer")]
+        harness, _model, _out = build_harness(self.root, replies)
+        result = harness.spawn_subagent("first-task")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("subagent failed", result)
+        self.assertIn("boom", result)
+        self.assertEqual(harness.sub_count, 0)
+        result = harness.spawn_subagent("second-task")
+        self.assertIn("second-answer", result)
+        self.assertEqual(harness.sub_count, 1)
+        path = os.path.join(harness.sessions_dir,
+                            harness.session.id + ".sub-1.jsonl")
+        self.assertTrue(os.path.exists(path))
+        self.assertFalse(os.path.exists(os.path.join(
+            harness.sessions_dir, harness.session.id + ".sub-2.jsonl")))
+        with open(path) as handle:
+            log = handle.read()
+        self.assertIn("second-task", log)
+
+    def test_task_tool_returns_error_when_spawn_raises(self):
+        # Issue #49: the task tool must surface a raising spawner as an
+        # error result, not propagate the exception.
+        def boom(_prompt):
+            raise ModelError("boom")
+
+        result = task_tool(boom).func(prompt="go")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("subagent failed", result)
+        self.assertIn("boom", result)
 
 
 if __name__ == "__main__":

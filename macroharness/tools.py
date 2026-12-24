@@ -6,8 +6,10 @@ and subagents both need to add to the same list and flow through the same
 permission pipeline.
 """
 
+import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -46,11 +48,56 @@ def decode_args(raw):
     return arguments, None
 
 
+_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+_INVALID_TOOL_NAME_CHARS_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def sanitize_tool_name(name):
+    """Valid OpenAI name (Issue #52): invalid chars -> ``_``; >64 chars
+    keep a prefix plus a short hash of the original (deterministic)."""
+    if not isinstance(name, str):
+        name = str(name)
+    if _TOOL_NAME_RE.match(name):
+        return name
+    sanitized = _INVALID_TOOL_NAME_CHARS_RE.sub("_", name) or "tool"
+    if len(sanitized) > 64:
+        suffix = "_" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+        sanitized = sanitized[:64 - len(suffix)] + suffix
+    return sanitized
+
+
+sanitise_tool_name = sanitize_tool_name
+
+
+def normalize_parameters(parameters):
+    """Plain object schema (Issue #52): type="object", properties a
+    dict, $schema dropped, required a list of strings if present."""
+    if not isinstance(parameters, dict):
+        return {"type": "object", "properties": {}}
+    result = dict(parameters)
+    result.pop("$schema", None)
+    result["type"] = "object"
+    if not isinstance(result.get("properties"), dict):
+        result["properties"] = {}
+    if "required" in result:
+        required = result["required"]
+        result["required"] = ([r for r in required if isinstance(r, str)]
+                              if isinstance(required, list) else [])
+    return result
+
+
+normalise_parameters = normalize_parameters
+
+
 class Tool:
     def __init__(self, name, description, parameters, func, read_only=False):
-        self.name = name
+        # Issue #52: sanitise here so the registry key (and therefore
+        # the name the model calls) is always a valid OpenAI function
+        # name, and normalise parameters so .parameters/.schema() are
+        # always a plain object schema. Valid built-ins are unchanged.
+        self.name = sanitize_tool_name(name)
         self.description = description
-        self.parameters = parameters
+        self.parameters = normalize_parameters(parameters)
         self.func = func
         self.read_only = read_only
 
@@ -58,9 +105,9 @@ class Tool:
         return {
             "type": "function",
             "function": {
-                "name": self.name,
+                "name": sanitize_tool_name(self.name),
                 "description": self.description,
-                "parameters": self.parameters,
+                "parameters": normalize_parameters(self.parameters),
             },
         }
 

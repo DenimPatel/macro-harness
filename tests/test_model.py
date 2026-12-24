@@ -522,6 +522,128 @@ class BlockingTests(unittest.TestCase):
         self.assertEqual(completion.message["tool_calls"], [{"id": "c1"}])
 
 
+class FinishReasonTests(unittest.TestCase):
+    """Issue #53: finish_reason handling and output-only fields."""
+
+    def _blocking_client(self, payload):
+        import json as json_module
+        client = Model("http://example.invalid", "m", "k", stream=False, max_retries=0)
+        client._open = lambda *_args: FakeBlockingResponse(
+            json_module.dumps(payload).encode())
+        return client
+
+    def _stream_client(self, lines):
+        client = Model("http://example.invalid", "m", "k", stream=True, max_retries=0)
+        client._open = lambda *_args: FakeResponse(lines)
+        return client
+
+    def test_blocking_length_with_tool_calls_raises_truncation(self):
+        client = self._blocking_client({"choices": [{
+            "finish_reason": "length",
+            "message": {"role": "assistant", "content": "",
+                        "tool_calls": [{"id": "c1", "type": "function",
+                                        "function": {"name": "run_bash",
+                                                     "arguments": "{\"command\": \"ls"}}]}}]})
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertIn("truncat", str(caught.exception).lower())
+        self.assertFalse(caught.exception.retryable)
+
+    def test_streaming_length_with_tool_calls_raises_truncation(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",'
+            '"type":"function","function":{"name":"run_bash",'
+            '"arguments":"{partial"}}]},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+            "data: [DONE]",
+        ])
+        with self.assertRaises(ModelError) as caught:
+            client.complete([{"role": "user", "content": "x"}], [])
+        self.assertIn("truncat", str(caught.exception).lower())
+        self.assertFalse(caught.exception.retryable)
+
+    def test_assemble_length_with_tool_calls_raises_truncation(self):
+        chunks = [{"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "type": "function",
+             "function": {"name": "run_bash", "arguments": "{\"command\": \"ls"}}]},
+            "finish_reason": "length"}]}]
+        with self.assertRaises(ModelError) as caught:
+            model_mod.assemble_message(chunks)
+        self.assertIn("truncat", str(caught.exception).lower())
+        self.assertFalse(caught.exception.retryable)
+
+    def test_blocking_plain_text_length_returned_as_is(self):
+        client = self._blocking_client({"choices": [{
+            "finish_reason": "length",
+            "message": {"role": "assistant", "content": "partial answer"}}]})
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "partial answer")
+        self.assertNotIn("tool_calls", completion.message)
+
+    def test_streaming_plain_text_length_returned_as_is(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "partial")
+
+    def test_blocking_content_filter_refusal_surfaces_as_reply(self):
+        client = self._blocking_client({"choices": [{
+            "finish_reason": "content_filter",
+            "message": {"role": "assistant", "content": "",
+                        "refusal": "blocked by policy"}}]})
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "blocked by policy")
+        self.assertNotIn("refusal", completion.message)
+
+    def test_streaming_content_filter_refusal_surfaces_as_reply(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"refusal":"blocked by policy"},'
+            '"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "blocked by policy")
+        self.assertNotIn("refusal", completion.message)
+
+    def test_blocking_normal_stop_strips_output_only_fields(self):
+        client = self._blocking_client({"choices": [{
+            "finish_reason": "stop",
+            "message": {"role": "assistant", "content": "hi",
+                        "refusal": "unused", "reasoning_content": "secret"}}]})
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertNotIn("refusal", completion.message)
+        self.assertNotIn("reasoning_content", completion.message)
+
+    def test_streaming_normal_tool_calls_unchanged_and_stripped(self):
+        client = self._stream_client([
+            'data: {"choices":[{"delta":{"content":"hi","reasoning_content":"secret",'
+            '"tool_calls":[{"index":0,"id":"c1","type":"function",'
+            '"function":{"name":"read_file","arguments":"{}"}}]},'
+            '"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
+            "data: [DONE]",
+        ])
+        completion = client.complete([{"role": "user", "content": "x"}], [])
+        self.assertEqual(completion.message["content"], "hi")
+        self.assertEqual(completion.message["tool_calls"][0]["function"]["name"], "read_file")
+        self.assertNotIn("refusal", completion.message)
+        self.assertNotIn("reasoning_content", completion.message)
+
+    def test_completion_strips_output_only_and_surfaces_refusal(self):
+        completion = model_mod.Completion(
+            {"role": "assistant", "content": "", "refusal": "nope",
+             "reasoning_content": "secret"}, {})
+        self.assertEqual(completion.message["content"], "nope")
+        self.assertNotIn("refusal", completion.message)
+        self.assertNotIn("reasoning_content", completion.message)
+
+
+
 class BodyTests(unittest.TestCase):
     def test_tools_and_stream_options_are_only_sent_when_relevant(self):
         import json as json_module

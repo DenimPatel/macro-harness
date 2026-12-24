@@ -17,7 +17,7 @@ import threading
 import time
 
 from .permissions import PolicyError
-from .tools import Tool
+from .tools import Tool, normalize_parameters, sanitize_tool_name
 
 PROTOCOL_VERSION = "2024-11-05"
 DESCRIPTION_LIMIT = 400
@@ -272,7 +272,10 @@ def _as_tool(server, spec):
     tool_name = spec.get("name")
     if not isinstance(tool_name, str) or not tool_name:
         raise ValueError("tool spec has no valid 'name': %r" % (spec,))
-    name = "%s__%s" % (server.name, tool_name)
+    # Issue #52: the namespaced name must be a valid OpenAI function
+    # name; the closure below still calls the server with the
+    # original tool_name, so the sanitised name stays callable.
+    name = sanitize_tool_name("%s__%s" % (server.name, tool_name))
     annotations = spec.get("annotations")
     if not isinstance(annotations, dict):
         annotations = {}
@@ -280,9 +283,10 @@ def _as_tool(server, spec):
     description = spec.get("description")
     if not isinstance(description, str):
         description = ""
-    parameters = spec.get("inputSchema")
-    if not isinstance(parameters, dict):
-        parameters = {"type": "object", "properties": {}}
+    # Issue #52: normalise inputSchema to a plain object schema
+    # (type forced to "object", properties a dict, $schema dropped,
+    # required a list of strings); non-dict schemas get the default.
+    parameters = normalize_parameters(spec.get("inputSchema"))
 
     def call(**arguments):
         return server.call(tool_name, arguments)

@@ -121,16 +121,30 @@ class Session:
 
     def append(self, event):
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        # A crash can leave a partial final line with no newline; writing
+        # straight after it would glue the new event onto the fragment and
+        # lose it on replay, so separate any unterminated tail first.
+        prefix = ""
+        try:
+            if os.path.getsize(self.path) > 0:
+                with open(self.path, "rb") as handle:
+                    handle.seek(-1, os.SEEK_END)
+                    prefix = "" if handle.read(1) == b"\n" else "\n"
+        except OSError:
+            pass
         with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+            handle.write(prefix + json.dumps(event, ensure_ascii=False) + "\n")
 
     def events(self):
         events = []
         if not os.path.exists(self.path):
             return events
-        with open(self.path, "r", encoding="utf-8") as handle:
-            for line in handle:
-                line = line.strip()
+        with open(self.path, "rb") as handle:
+            for raw_line in handle:
+                try:
+                    line = raw_line.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue  # corrupt bytes: skip the line, keep replaying
                 if not line:
                     continue
                 try:

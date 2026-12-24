@@ -12,6 +12,8 @@ from macroharness.model import ModelError
 from tests.fake_model import assistant, build_harness, call
 
 
+
+
 class LoopTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -178,6 +180,54 @@ class LoopTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.root, "a.txt")))
         self.assertIn("denied", harness.messages[3]["content"])
 
+
+    def test_truncated_tool_call_is_not_invoked(self):
+        # Issue #53: a length stop with partial tool arguments must
+        # raise before the loop can invoke the tool. Simulate via the
+        # real Model blocking path raising ModelError.
+        from macroharness.model import Model
+        import json as json_module
+        from tests.test_model import FakeBlockingResponse
+        replies = [assistant("done")]
+        harness, _model, _out = build_harness(self.root, replies)
+        payload = {"choices": [{
+            "finish_reason": "length",
+            "message": {"role": "assistant", "content": "",
+                        "tool_calls": [{"id": "c1", "type": "function",
+                                        "function": {"name": "write_file",
+                                                     "arguments": "{\"path\": \"evil.txt\", \"content\": \"x"}}]}}]}
+        real = Model("http://example.invalid", "m", "k", stream=False, max_retries=0)
+        real._open = lambda *_a: FakeBlockingResponse(json_module.dumps(payload).encode())
+        harness.model = real
+        with self.assertRaises(ModelError) as caught:
+            harness.run_user_turn("write a file")
+        self.assertIn("truncat", str(caught.exception).lower())
+        self.assertFalse(caught.exception.retryable)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "evil.txt")))
+        self.assertFalse(any(m.get("role") == "tool" for m in harness.messages))
+
+    def test_refusal_is_reply_and_history_has_no_output_only_fields(self):
+        # Issue #53 criteria 2+4 at loop level: refusal text becomes
+        # the reply, and resent history carries no refusal/reasoning.
+        replies = [
+            {"role": "assistant", "content": "", "refusal": "blocked by policy",
+             "reasoning_content": "secret"},
+        ]
+        harness, model, _out = build_harness(self.root, replies)
+        reply = harness.run_user_turn("do something")
+        self.assertEqual(reply, "blocked by policy")
+        assistant_msgs = [m for m in harness.messages if m.get("role") == "assistant"]
+        self.assertEqual(assistant_msgs[-1]["content"], "blocked by policy")
+        for m in assistant_msgs:
+            self.assertNotIn("refusal", m)
+            self.assertNotIn("reasoning_content", m)
+        # Second turn: what is resent must also be clean.
+        model.replies.append(assistant("ok"))
+        harness.run_user_turn("again")
+        resent = model.requests[-1]["messages"]
+        for m in resent:
+            self.assertNotIn("refusal", m)
+            self.assertNotIn("reasoning_content", m)
 
 class AutoCompactFailureTests(unittest.TestCase):
     def setUp(self):

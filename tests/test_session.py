@@ -217,6 +217,51 @@ class SessionTests(unittest.TestCase):
             handle.write('{"t": "user", "text": "trunc')
         self.assertEqual(len(session.messages()), 1)
 
+    def test_append_after_truncated_tail_replays_next_event(self):
+        session = Session.create(self.sessions, "x")
+        session.append({"t": "user", "text": "hi"})
+        with open(session.path, "a") as handle:
+            handle.write('{"t": "user", "text": "trunc')
+        session.append({"t": "user", "text": "next-turn"})
+        self.assertEqual(session.events(), [
+            {"t": "user", "text": "hi"},
+            {"t": "user", "text": "next-turn"},
+        ])
+        self.assertEqual(session.messages(), [
+            {"role": "user", "content": "hi"},
+            {"role": "user", "content": "next-turn"},
+        ])
+        # A further append still lands on its own line.
+        session.append({"t": "user", "text": "third"})
+        self.assertEqual(session.events()[-1], {"t": "user", "text": "third"})
+
+    def test_invalid_utf8_lines_are_skipped_and_valid_events_survive(self):
+        session = Session.create(self.sessions, "x")
+        session.append({"t": "user", "text": "before"})
+        with open(session.path, "ab") as handle:
+            handle.write(b"\xff\xfe not utf-8\n")
+            handle.write(b'{"t": "user", "text": "bad \xff"}\n')
+        session.append({"t": "user", "text": "after"})
+        self.assertEqual(session.events(), [
+            {"t": "user", "text": "before"},
+            {"t": "user", "text": "after"},
+        ])
+        self.assertEqual(session.messages(), [
+            {"role": "user", "content": "before"},
+            {"role": "user", "content": "after"},
+        ])
+
+    def test_append_after_invalid_utf8_tail_replays_next_event(self):
+        session = Session.create(self.sessions, "x")
+        session.append({"t": "user", "text": "hi"})
+        with open(session.path, "ab") as handle:
+            handle.write(b"\xff truncated")
+        session.append({"t": "user", "text": "next-turn"})
+        self.assertEqual(session.events(), [
+            {"t": "user", "text": "hi"},
+            {"t": "user", "text": "next-turn"},
+        ])
+
     def test_resume_latest_ignores_subagent_logs(self):
         Session.at(self.sessions, "20260101-000000-a").append({"t": "user", "text": "a"})
         Session.at(self.sessions, "20260202-000000-b").append({"t": "user", "text": "b"})

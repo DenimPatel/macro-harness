@@ -215,7 +215,12 @@ def compact(messages, model, accounting, budget=None):
         {"role": "system", "content": SUMMARY_PROMPT},
         {"role": "user", "content": render(folded)},
     ]
-    if budget is not None and accounting.total >= budget:
+    # Issue #48: checking only `total >= budget` lets a call started just
+    # under budget spend arbitrarily far past it -- the summarizer request
+    # is the whole folded transcript. Estimate the request first and skip
+    # when it would not fit; this also covers total >= budget, since the
+    # estimate is positive.
+    if budget is not None and accounting.total + estimate_tokens(request) > budget:
         return messages, None
     try:
         completion = model.complete(request, [])
