@@ -55,9 +55,59 @@ class SubagentTests(unittest.TestCase):
         self.assertIn("assistant", kinds)
 
     def test_depth_two_is_refused(self):
-        harness, _model, _out = build_harness(self.root, [])
-        harness.depth = 1
-        self.assertIn("cannot spawn subagents", harness.spawn_subagent("nested"))
+        # Integration through the shared registry: the subagent's own `task`
+        # call must be refused, not routed back through the parent's spawner.
+        replies = [
+            assistant(tool_calls=[call("task", {"prompt": "level1"})]),
+            assistant(tool_calls=[call("task", {"prompt": "level2"})]),
+            assistant("subagent-answer"),
+            assistant("done"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies)
+
+        reply = harness.run_user_turn("delegate")
+
+        self.assertEqual(reply, "done")
+        self.assertEqual(harness.sub_count, 1)
+        sub_path = os.path.join(harness.sessions_dir,
+                                harness.session.id + ".sub-1.jsonl")
+        self.assertTrue(os.path.exists(sub_path))
+        with open(sub_path) as handle:
+            sub_log = handle.read()
+        self.assertIn("error: subagents cannot spawn subagents", sub_log)
+        nested_path = os.path.join(harness.sessions_dir,
+                                   harness.session.id + ".sub-2.jsonl")
+        self.assertFalse(os.path.exists(nested_path))
+        # The parent's task still worked: its result carries the subagent answer.
+        self.assertIn("subagent-answer", harness.messages[3]["content"])
+
+    def test_parent_task_still_works_after_nested_refusal(self):
+        replies = [
+            assistant(tool_calls=[call("task", {"prompt": "level1"})]),
+            assistant(tool_calls=[call("task", {"prompt": "level2"})]),
+            assistant("first-answer"),
+            assistant(tool_calls=[call("task", {"prompt": "level1-again"})]),
+            assistant("second-answer"),
+            assistant("done"),
+        ]
+        harness, _model, _out = build_harness(self.root, replies)
+
+        reply = harness.run_user_turn("delegate")
+
+        self.assertEqual(reply, "done")
+        # Two legitimate top-level spawns; the nested attempt spawned nothing.
+        self.assertEqual(harness.sub_count, 2)
+        self.assertIn("first-answer", harness.messages[3]["content"])
+        self.assertIn("second-answer", harness.messages[5]["content"])
+        for number in (1, 2):
+            path = os.path.join(harness.sessions_dir,
+                                "%s.sub-%d.jsonl" % (harness.session.id, number))
+            self.assertTrue(os.path.exists(path))
+        self.assertFalse(os.path.exists(os.path.join(
+            harness.sessions_dir, harness.session.id + ".sub-3.jsonl")))
+        with open(os.path.join(harness.sessions_dir,
+                               harness.session.id + ".sub-1.jsonl")) as handle:
+            self.assertIn("error: subagents cannot spawn subagents", handle.read())
 
     def test_subagent_tokens_count_against_the_parent(self):
         replies = [

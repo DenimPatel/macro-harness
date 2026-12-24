@@ -17,6 +17,7 @@ import time
 from . import context
 from .permissions import Permissions
 from .session import Session
+from .subagents import subagent_registry
 from .tools import decode_args, truncate
 
 MAX_PARALLEL_TOOLS = 4
@@ -24,7 +25,8 @@ SUBAGENT_MAX_STEPS = 8
 
 SUBAGENT_SYSTEM_PROMPT = (
     "You are a subagent handling one self-contained task.\n"
-    "You have read_file, write_file, edit_file, run_bash and task.\n"
+    "You have read_file, write_file, edit_file and run_bash.\n"
+    "You cannot delegate: a task call is refused.\n"
     "You cannot ask the user anything: any call that would need approval is denied.\n"
     "Read before you write, run what you write, and finish by reporting what you "
     "did and what you verified, in a few lines."
@@ -270,9 +272,18 @@ class Harness:
             self.permissions.policy, self.permissions.path,
             state_dir=self.permissions.state_dir, interactive=False,
             out=self.permissions.out)
+        # Bound at depth 1: this spawner always refuses, so a `task` call
+        # from inside the subagent gets the depth error and spawns nothing.
+        def sub_spawn(_prompt):
+            return "error: subagents cannot spawn subagents"
+        # The subagent must not share the parent registry: its `task` tool
+        # closes over this (depth-0) spawner, so a nested `task` call would
+        # spawn a sub-subagent. Give it a copy whose `task` is bound to the
+        # depth-1 spawner, which refuses; all other tools stay shared.
+        sub_registry = subagent_registry(self.registry, sub_spawn)
         sub = Harness(
             model=self.model,
-            registry=self.registry,
+            registry=sub_registry,
             permissions=sub_permissions,
             session=sub_session,
             accounting=self.accounting,  # shared: a subagent cannot outspend the parent

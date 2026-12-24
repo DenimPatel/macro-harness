@@ -21,6 +21,20 @@ def slugify(text, limit=32):
     return "".join(kept).strip("-")[:limit]
 
 
+def _validate_session_id(sessions_dir, session_id):
+    """Reject ids that would escape the sessions directory.
+
+    A session id is a plain file stem (see Session.create / slugify), so any
+    path separator, parent reference or absolute path is not a session that
+    lives in ``sessions_dir`` -- report it exactly like a missing one.
+    """
+    if (not isinstance(session_id, str) or not session_id
+            or "/" in session_id or "\\" in session_id
+            or ".." in session_id or os.path.isabs(session_id)):
+        raise FileNotFoundError(
+            "no session %r in %s" % (session_id, sessions_dir))
+
+
 class Session:
     """One append-only JSONL file. Writing is the only mutation."""
 
@@ -37,6 +51,7 @@ class Session:
 
     @classmethod
     def at(cls, sessions_dir, name):
+        _validate_session_id(sessions_dir, name)
         return cls(os.path.join(sessions_dir, name + ".jsonl"))
 
     @classmethod
@@ -50,6 +65,7 @@ class Session:
             if not candidates:
                 raise FileNotFoundError("no sessions in %s" % sessions_dir)
             return cls(os.path.join(sessions_dir, candidates[-1]))
+        _validate_session_id(sessions_dir, session_id)
         path = os.path.join(sessions_dir, session_id + ".jsonl")
         if not os.path.exists(path):
             raise FileNotFoundError("no session %r in %s" % (session_id, sessions_dir))
@@ -88,13 +104,18 @@ def messages_from_events(events):
     """
     messages = []
     for event in events:
+        if not isinstance(event, dict):
+            continue  # a corrupt log line must not stop the replay
         kind = event.get("t")
         if kind == "system":
             messages.append({"role": "system", "content": event.get("text", "")})
         elif kind == "user":
             messages.append({"role": "user", "content": event.get("text", "")})
         elif kind == "assistant":
-            messages.append(event["message"])
+            message = event.get("message")
+            if not isinstance(message, dict):
+                continue
+            messages.append(message)
         elif kind == "tool":
             messages.append({
                 "role": "tool",
@@ -102,7 +123,13 @@ def messages_from_events(events):
                 "content": event.get("content", ""),
             })
         elif kind == "compact":
-            folded = set(event.get("folded") or [])
+            folded_value = event.get("folded")
+            if (not isinstance(folded_value, list)
+                    or not all(isinstance(index, int)
+                               and not isinstance(index, bool)
+                               for index in folded_value)):
+                continue
+            folded = set(folded_value)
             if not folded:
                 continue
             first = min(folded)

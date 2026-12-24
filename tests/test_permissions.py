@@ -113,6 +113,81 @@ class AskTests(unittest.TestCase):
                 "write_file", {"path": "src/other.py", "content": "y"}).allowed)
 
 
+class ShellMetacharacterTests(unittest.TestCase):
+    """Issue #10: allow globs must not swallow shell metacharacters."""
+
+    def test_metacharacter_commands_are_not_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        commands = [
+            "ls ; id",
+            "ls && id",
+            "ls | id",
+            "ls > x",
+            "ls < /etc/passwd",
+            "ls $(id)",
+            "ls `id`",
+            "ls -la\nid",
+            "ls -la\rid",
+            "cat > .macroharness/policy.json",
+            "cat > .macroharness/policy.json <<'EOF'\n{}\nEOF",
+            "git status ; id",
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertNotEqual(verb, ALLOW)
+
+    def test_plain_commands_still_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["ls -la", "git status --short", "git status"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertEqual(verb, ALLOW)
+
+    def test_allow_glob_falls_through_to_ask_for_metacharacters(self):
+        rules = [
+            {"tool": "run_bash", "arg": "ls *", "verb": ALLOW},
+            {"tool": "run_bash", "arg": "echo *", "verb": ALLOW},
+            {"tool": "*", "arg": "*", "verb": ASK},
+        ]
+        _policy, permissions_ = console(rules)
+        for command in ["ls ; id", "ls $HOME", "ls ${HOME}", "echo $HOME"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertEqual(verb, ASK)
+        # rule_matches itself reflects the guard for allow globs.
+        allow_glob = {"tool": "run_bash", "arg": "ls *", "verb": ALLOW}
+        self.assertFalse(permissions.rule_matches(
+            allow_glob, "run_bash", "ls ; id"))
+        self.assertTrue(permissions.rule_matches(
+            allow_glob, "run_bash", "ls -la"))
+
+    def test_derive_rule_keeps_metacharacter_commands_exact(self):
+        commands = [
+            "ls < /etc/passwd",
+            "ls -la\nid",
+            "ls -la\rid",
+            "echo $HOME",
+            "echo ${HOME}",
+        ]
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    permissions.derive_rule(
+                        "run_bash", {"command": command}),
+                    {"tool": "run_bash", "arg": command, "verb": ALLOW})
+
+    def test_exact_allow_rule_matches_only_the_exact_metacharacter_command(self):
+        rule = {"tool": "run_bash", "arg": "ls; rm -rf /", "verb": ALLOW}
+        self.assertTrue(permissions.rule_matches(
+            rule, "run_bash", "ls; rm -rf /"))
+        self.assertFalse(permissions.rule_matches(
+            rule, "run_bash", "ls; id"))
+
+
 class DerivationTests(unittest.TestCase):
     def test_bash_rule_widens_to_the_first_token(self):
         self.assertEqual(

@@ -18,7 +18,7 @@ import os
 ALLOW, ASK, DENY = "allow", "ask", "deny"
 VERBS = (ALLOW, ASK, DENY)
 FILE_TOOLS = ("read_file", "write_file", "edit_file")
-SHELL_METACHARACTERS = (";", "&", "|", ">", "`", "$(")
+SHELL_METACHARACTERS = (";", "&", "|", ">", "<", "`", "$(", "$", "\n", "\r")
 
 DEFAULT_RULES = [
     {"tool": "read_file", "arg": "*", "verb": ALLOW},
@@ -167,10 +167,27 @@ def primary_arg(tool, arguments):
     return json.dumps(arguments, sort_keys=True)
 
 
+def _has_shell_metacharacters(command):
+    return any(token in command for token in SHELL_METACHARACTERS)
+
+
 def rule_matches(rule, tool, argument):
     if not fnmatch.fnmatchcase(tool, rule["tool"]):
         return False
     pattern = rule["arg"]
+    # An exact pattern matches only itself, metacharacters included: this is
+    # what derive_rule produces for a command it refuses to widen.
+    if argument == pattern:
+        return True
+    # Issue #10: a glob allow for run_bash must not swallow a command that
+    # carries shell metacharacters (``ls ; id``, ``cat > policy.json``,
+    # a heredoc, ``$VAR`` ...). Such a command falls through to the next
+    # rule (typically ask-all) instead of being silently allowed. Ask and
+    # deny globs are unaffected, so they still catch these commands.
+    if (tool == "run_bash" and rule.get("verb") == ALLOW
+            and any(char in pattern for char in "*?[")
+            and _has_shell_metacharacters(argument)):
+        return False
     if fnmatch.fnmatchcase(argument, pattern):
         return True
     # "git status *" should also cover a bare "git status".
@@ -187,7 +204,7 @@ def derive_rule(tool, arguments):
     """
     if tool == "run_bash":
         command = str(arguments.get("command") or "").strip()
-        if (not command or any(token in command for token in SHELL_METACHARACTERS)
+        if (not command or _has_shell_metacharacters(command)
                 or " " not in command):
             pattern = command
         else:

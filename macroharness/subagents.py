@@ -5,7 +5,7 @@ list, the same tools and the same policy, and hands back only its final answer,
 so a large search does not have to live in the parent's transcript forever.
 """
 
-from .tools import Tool
+from .tools import Registry, Tool
 
 TASK_SCHEMA = {
     "type": "object",
@@ -31,3 +31,21 @@ def task_tool(spawn):
     def task(prompt):
         return spawn(prompt)
     return Tool("task", TASK_DESCRIPTION, TASK_SCHEMA, task, read_only=False)
+
+
+def subagent_registry(parent_registry, spawn):
+    """A copy of the parent registry with `task` rebound to `spawn`.
+
+    The parent's `task` tool closes over the parent's spawner (depth 0), so
+    sharing the parent registry would let a subagent spawn sub-subagents.
+    The subagent instead gets its own registry: every other tool (built-ins
+    and MCP alike) is shared unchanged, but `task` is bound to a spawner at
+    depth 1, which refuses. If the parent has no `task` tool, none is added.
+    """
+    registry = Registry()
+    for name in parent_registry.names():
+        tool = parent_registry.get(name)
+        if name == "task":
+            tool = task_tool(spawn)
+        registry.register(tool)
+    return registry
