@@ -461,6 +461,80 @@ class McpTests(unittest.TestCase):
             self.assertIsNot(server.process, first)
             self.assertIsNotNone(first.poll())
 
+    def test_three_dead_servers_start_concurrently(self):
+        # Issue #57 criterion 1: 3 dead servers (timeout=1, attempts=2)
+        # start in <3s (was 6.01s sequential = 3x2x1s).
+        config = {"servers": {
+            "dead%d" % i: fake_server_config("hang") for i in range(3)}}
+        lines = []
+        started_at = time.monotonic()
+        opened = mcp_mod.load_servers(Registry(), config, self.root,
+                                      out=lines.append, attempts=2,
+                                      timeout=1)
+        elapsed = time.monotonic() - started_at
+        self.assertEqual(opened, [])
+        self.assertLess(elapsed, 3,
+                        "3 dead servers took %.2fs (sequential was 6.01s)"
+                        % elapsed)
+        for i in range(3):
+            self.assertTrue(
+                any("dead%d unavailable" % i in line for line in lines),
+                lines)
+
+    def test_concurrent_start_registers_in_config_order(self):
+        # Issue #57 criterion 2: servers start concurrently but tools
+        # register sequentially in config order, so the collision
+        # winner is still the first server in config order even when
+        # the second server's handshake finishes first.
+        registry = Registry()
+        lines = []
+        config = {"servers": {
+            "a": fake_server_config("slowfirst"),
+            "a__b": fake_server_config("second"),
+        }}
+        opened = mcp_mod.load_servers(registry, config, self.root,
+                                      out=lines.append)
+        self.addCleanup(lambda: [s.close() for s in opened])
+        self.assertEqual([s.name for s in opened], ["a", "a__b"])
+        self.assertEqual(registry.names(), ["a__b__c"])
+        tool = registry.get("a__b__c")
+        self.assertIsNotNone(tool)
+        self.assertEqual(tool.func(text="hi"), "from-first: hi")
+        self.assertTrue(
+            any("collision" in line and "a__b__c" in line for line in lines),
+            lines)
+        # Registration messages also follow config order.
+        self.assertLess(
+            next(i for i, line in enumerate(lines) if "a ->" in line),
+            next(i for i, line in enumerate(lines) if "a__b ->" in line),
+            lines)
+
+    def test_keyboard_interrupt_during_concurrent_start_leaks_nothing(self):
+        # Issue #57 criterion 2: a BaseException while servers start
+        # concurrently closes every started server (no leaked procs).
+        config = {"servers": {
+            "first": fake_server_config(""),
+            "second": fake_server_config(""),
+        }}
+        seen = []
+        orig_start = McpServer.start
+        def flaky(self):
+            seen.append(self)
+            tools = orig_start(self)
+            if self.name == "second":
+                raise KeyboardInterrupt
+            return tools
+        with mock.patch.object(McpServer, "start", flaky):
+            with self.assertRaises(KeyboardInterrupt):
+                mcp_mod.load_servers(Registry(), config, self.root,
+                                     out=lambda _: None)
+        self.addCleanup(lambda: [s.close() for s in seen])
+        self.assertEqual(sorted(s.name for s in seen), ["first", "second"])
+        for srv in seen:
+            self.assertIsNotNone(srv.process)
+            self.assertIsNotNone(srv.process.poll(),
+                                 "%s process leaked" % srv.name)
+
     def test_no_leaked_process_after_close(self):
         server = McpServer("flood", fake_server_config("flood"), self.root, timeout=5)
         server.start()

@@ -1,6 +1,7 @@
 """Retries and streaming: the two layers that sit inside the model client."""
 
 import io
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
@@ -657,6 +658,149 @@ class BodyTests(unittest.TestCase):
             client._body([{"role": "user", "content": "x"}], [{"type": "function"}], True))
         self.assertIn("tools", streaming)
         self.assertEqual(streaming["stream_options"], {"include_usage": True})
+
+
+def _best_time(fn, reps):
+    """Minimum wall time over `reps` runs (min is robust to hiccups)."""
+    best = None
+    for _ in range(reps):
+        start = time.perf_counter()
+        fn()
+        elapsed = time.perf_counter() - start
+        if best is None or elapsed < best:
+            best = elapsed
+    return best
+
+
+class LinearScalingTests(unittest.TestCase):
+    """Issue #56: streaming assembly must be linear, not O(n^2).
+
+    `message["content"] += text` (and the tool-call equivalent) copies
+    the accumulated string on every chunk. 8000 chunks must therefore
+    take <10x the time of 1000 chunks (it took ~50x before the fix),
+    and the assembled result must stay byte-identical.
+    """
+
+    def test_assemble_content_scaling_is_linear(self):
+        chunk_text = "x" * 100
+
+        def make_chunks(n):
+            return [{"choices": [{"delta": {"content": chunk_text}}]}
+                    for _ in range(n)]
+
+        small, large = make_chunks(1000), make_chunks(8000)
+        # Correctness first: same final message, same on_text order.
+        seen = []
+        message, _usage = model_mod.assemble_message(large, on_text=seen.append)
+        self.assertEqual(message["content"], chunk_text * 8000)
+        self.assertEqual(seen, [chunk_text] * 8000)
+
+        model_mod.assemble_message(small)  # warm up
+        t_small = _best_time(lambda: model_mod.assemble_message(small), 5)
+        t_large = _best_time(lambda: model_mod.assemble_message(large), 3)
+        self.assertLess(
+            t_large / t_small, 10.0,
+            "content assembly is super-linear: 1000 chunks %.4fs, "
+            "8000 chunks %.4fs" % (t_small, t_large))
+
+    def test_assemble_tool_arguments_scaling_is_linear(self):
+        chunk_text = "y" * 100
+
+        def make_chunks(n):
+            chunks = [{"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "type": "function",
+                 "function": {"name": "run_bash", "arguments": ""}}]}}]}]
+            chunks += [{"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": chunk_text}}]}}]}
+                for _ in range(n)]
+            return chunks
+
+        small, large = make_chunks(1000), make_chunks(8000)
+        message, _usage = model_mod.assemble_message(large)
+        self.assertEqual(message["tool_calls"][0]["function"]["arguments"],
+                         chunk_text * 8000)
+        self.assertEqual(message["tool_calls"][0]["function"]["name"], "run_bash")
+
+        model_mod.assemble_message(small)  # warm up
+        t_small = _best_time(lambda: model_mod.assemble_message(small), 5)
+        t_large = _best_time(lambda: model_mod.assemble_message(large), 3)
+        self.assertLess(
+            t_large / t_small, 10.0,
+            "tool-call assembly is super-linear: 1000 chunks %.4fs, "
+            "8000 chunks %.4fs" % (t_small, t_large))
+
+    def test_stream_content_scaling_is_linear(self):
+        chunk_text = "z" * 100
+
+        def make_lines(n):
+            lines = ['data: {"choices":[{"delta":{"content":"%s"}}]}' % chunk_text
+                     for _ in range(n)]
+            lines.append("data: [DONE]")
+            return lines
+
+        def run(lines):
+            client = Model("http://example.invalid", "m", "k", stream=True)
+            client._open = lambda *_args: FakeResponse(lines)
+            return client.complete([], [])
+
+        small, large = make_lines(1000), make_lines(8000)
+        completion = run(large)
+        self.assertEqual(completion.message["content"], chunk_text * 8000)
+
+        run(small)  # warm up
+        t_small = _best_time(lambda: run(small), 5)
+        t_large = _best_time(lambda: run(large), 3)
+        self.assertLess(
+            t_large / t_small, 10.0,
+            "streamed content assembly is super-linear: 1000 chunks "
+            "%.4fs, 8000 chunks %.4fs" % (t_small, t_large))
+
+
+class Issue50Tests(unittest.TestCase):
+    """Issue #50: base_url normalisation and fail-fast validation."""
+
+    def _full_url(self, base_url):
+        client = Model(base_url, "m", "k", stream=False)
+        return client._request([], [], False).full_url
+
+    def test_pasted_chat_completions_suffix_yields_exactly_one(self):
+        for base_url in (
+                "https://api.openai.com/v1/chat/completions",
+                "https://api.openai.com/v1/chat/completions/",
+                "https://api.openai.com/v1/chat/completions/chat/completions"):
+            with self.subTest(base_url=base_url):
+                self.assertEqual(
+                    self._full_url(base_url),
+                    "https://api.openai.com/v1/chat/completions")
+
+    def test_trailing_slash_v1_yields_exactly_one(self):
+        self.assertEqual(self._full_url("https://api.openai.com/v1/"),
+                         "https://api.openai.com/v1/chat/completions")
+        self.assertEqual(self._full_url("https://api.openai.com/v1"),
+                         "https://api.openai.com/v1/chat/completions")
+
+    def test_empty_base_url_fails_fast_with_model_error(self):
+        for base_url in ("", "   ", None):
+            with self.subTest(base_url=base_url):
+                with self.assertRaises(ModelError):
+                    Model(base_url, "m", "k")
+
+    def test_query_string_base_url_rejected_with_model_error(self):
+        for base_url in ("https://api.openai.com/v1?api_key=secret",
+                         "https://api.openai.com/v1/chat/completions?x=1",
+                         "https://api.openai.com/v1#fragment"):
+            with self.subTest(base_url=base_url):
+                with self.assertRaises(ModelError):
+                    Model(base_url, "m", "k")
+
+    def test_default_deepseek_url_unchanged(self):
+        from macroharness.__main__ import DEFAULT_BASE_URL
+        self.assertEqual(DEFAULT_BASE_URL, "https://api.deepseek.com")
+        client = Model(DEFAULT_BASE_URL, "m", "k", stream=False)
+        self.assertEqual(client.base_url, "https://api.deepseek.com")
+        self.assertEqual(client._request([], [], False).full_url,
+                         "https://api.deepseek.com/chat/completions")
+
 
 
 if __name__ == "__main__":

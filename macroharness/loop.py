@@ -68,6 +68,10 @@ class Harness:
         self.last_reply = ""
         self.last_steps = 0
         self.last_turn_tokens = 0
+        # Issue #54: True when the last turn ended via a "[stopped: ...]"
+        # path (budget, max-steps, or the no-reply fallback), so callers
+        # such as the one-shot CLI can exit nonzero. Reset every turn.
+        self.last_stopped = False
         # Auto-compact throttle (issue #35): message count at the last
         # failed auto-compact, and whether it already failed this turn.
         # A failed fold is not retried on later steps of the same turn
@@ -89,6 +93,7 @@ class Harness:
     def run_user_turn(self, user_text):
         """micro's outer loop body, plus budget, accounting and compaction."""
         start_tokens = self.accounting.total
+        self.last_stopped = False
         self._auto_compact_failed_this_turn = False
         if (self._auto_compact_failed_at is not None
                 and len(self.messages) != self._auto_compact_failed_at):
@@ -136,6 +141,10 @@ class Harness:
 
         if reply is None:
             reply = "[stopped: no reply]"
+        # Issue #54: every "[stopped: ...]" ending (budget, max-steps,
+        # no-reply fallback) marks the turn stopped; a normal reply,
+        # even an empty one, does not.
+        self.last_stopped = reply.startswith("[stopped:")
         if not printed:
             self.out(reply)
         self.last_reply = reply

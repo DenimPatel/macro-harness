@@ -14,6 +14,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import tempfile
 
 ALLOW, ASK, DENY = "allow", "ask", "deny"
 VERBS = (ALLOW, ASK, DENY)
@@ -129,13 +130,37 @@ def default_policy():
     return {"version": 1, "rules": [dict(rule) for rule in DEFAULT_RULES]}
 
 
+def atomic_write(path, write):
+    """Write via a unique temp file in the same directory, then os.replace.
+
+    Issue #46: a shared ``<path>.tmp`` name lets concurrent writers replace
+    or remove each other's temp file, and truncating the destination in
+    place leaves empty/corrupt state after a crash. ``tempfile.mkstemp``
+    gives each writer its own temp file; the destination is only touched
+    by the atomic replace. On failure the temp file is removed and the
+    destination is left as it was.
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(
+        dir=directory, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            write(handle)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
 def write_policy(path, policy):
     """Atomic, so a crash mid-write cannot leave an unparseable policy."""
-    temporary = path + ".tmp"
-    with open(temporary, "w", encoding="utf-8") as handle:
+    def write(handle):
         json.dump(policy, handle, indent=2)
         handle.write("\n")
-    os.replace(temporary, path)
+    atomic_write(path, write)
 
 
 def ensure_policy(state_dir):
@@ -243,8 +268,8 @@ def mark_trusted(state_dir, path, digest=None, **kwargs):
         digest = policy_digest(path)
     elif isinstance(digest, (bytes, bytearray)):
         digest = hashlib.sha256(bytes(digest)).hexdigest()
-    with open(os.path.join(state_dir, "trusted.json"), "w", encoding="utf-8") as handle:
-        json.dump({"policy_sha256": digest}, handle)
+    atomic_write(os.path.join(state_dir, "trusted.json"),
+                 lambda handle: json.dump({"policy_sha256": digest}, handle))
 
 
 def _default_trust_prompt(question):
@@ -282,7 +307,9 @@ def trust_policy(state_dir, path, prompt_fn=None, interactive=True, out=print):
         try:
             with open(trusted_file, "r", encoding="utf-8") as handle:
                 trusted = json.load(handle)
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            # Issue #46: non-UTF-8 trusted.json is corrupt trust state,
+            # not a crash: fall through to the prompt/refusal below.
             trusted = {}
     if not isinstance(trusted, dict):
         # A trusted.json that is valid JSON but not an object (``[]``, ``"x"``,

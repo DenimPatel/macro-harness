@@ -106,11 +106,17 @@ class Session:
                 entry for entry in os.listdir(sessions_dir)
                 if entry.endswith(".jsonl") and ".sub-" not in entry
             ) if os.path.isdir(sessions_dir) else []
-            if not candidates:
-                raise FileNotFoundError("no sessions in %s" % sessions_dir)
-            session = cls(os.path.join(sessions_dir, candidates[-1]))
-            session.sub_count = _count_subagents(sessions_dir, session.id)
-            return session
+            # Issue #45: skip zero-event files (e.g. left by a failed
+            # startup or a crash right after creation) so an empty
+            # newer log does not hide the real previous conversation.
+            # Explicit resume by id below is unaffected.
+            for entry in reversed(candidates):
+                session = cls(os.path.join(sessions_dir, entry))
+                if session.events():
+                    session.sub_count = _count_subagents(
+                        sessions_dir, session.id)
+                    return session
+            raise FileNotFoundError("no sessions in %s" % sessions_dir)
         _validate_session_id(sessions_dir, session_id)
         path = os.path.join(sessions_dir, session_id + ".jsonl")
         if not os.path.exists(path):

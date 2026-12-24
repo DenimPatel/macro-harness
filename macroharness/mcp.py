@@ -300,7 +300,7 @@ def _as_tool(server, spec):
     )
 
 
-def load_servers(registry, config, root, out=print, attempts=2):
+def load_servers(registry, config, root, out=print, attempts=2, timeout=None):
     """Start every configured server and register its tools. Fail soft."""
     # Issue #11: the top-level shape is a startup error (PolicyError);
     # a single bad server spec below stays fail-soft.
@@ -314,52 +314,99 @@ def load_servers(registry, config, root, out=print, attempts=2):
         raise PolicyError(
             "mcp config 'servers' must be an object, got %s"
             % type(servers).__name__)
-    opened = []
+    # Issue #57: start servers concurrently (one thread each, retries
+    # included), so N dead servers cost ~one timeout instead of N.
+    # Registration below stays sequential in config order, so tool
+    # registration order and collision behaviour are unchanged.
+    entries = []  # (name, spec) in config order; spec None = bad spec
     for name, spec in servers.items():
-        if not isinstance(spec, dict):
-            out("mcp: %s unavailable: server spec must be an object, got %r"
-                % (name, spec))
-            continue
-        tools = None
+        entries.append((name, spec if isinstance(spec, dict) else None))
+    results = {}
+    started = []  # every server that started, for cleanup on failure
+    started_lock = threading.Lock()
+
+    def _start_one(name, spec):
+        last_error = None
         for attempt in range(1, attempts + 1):
-            server = McpServer(name, spec, root)
+            kwargs = {} if timeout is None else {"timeout": timeout}
+            server = McpServer(name, spec, root, **kwargs)
             try:
                 tools = server.start()
-                break
             except BaseException as error:
                 server.close()
-                if not isinstance(error, Exception): [s.close() for s in opened]; raise
-                if attempt == attempts:
+                if not isinstance(error, Exception):
+                    results[name] = (None, None, error)
+                    return
+                last_error = error
+                continue
+            with started_lock:
+                started.append(server)
+            results[name] = (server, tools, None)
+            return
+        results[name] = (None, None, last_error)
+
+    threads = {}
+    for name, spec in entries:
+        if spec is None:
+            continue
+        thread = threading.Thread(target=_start_one, args=(name, spec),
+                                  daemon=True)
+        thread.start()
+        threads[name] = thread
+    opened = []
+    try:
+        for name, spec in entries:
+            if spec is None:
+                out("mcp: %s unavailable: server spec must be an object, "
+                    "got %r" % (name, servers[name]))
+                continue
+            threads[name].join()
+            server, tools, error = results[name]
+            if error is not None and not isinstance(error, Exception):
+                raise error
+            if tools is None:
+                if error is not None:
                     out("mcp: %s unavailable: %s" % (name, error))
-        if tools is None:
-            continue
-        # Issue #37: registration is fail-soft per tool. A malformed spec
-        # is skipped (the server stays up for its valid tools), and a
-        # namespaced name collision keeps the first tool registered
-        # instead of silently overwriting it (tools.Registry.register
-        # overwrites by design, so the check lives here).
-        registered = 0
-        try:
-            for spec_tool in tools:
-                try:
-                    tool = _as_tool(server, spec_tool)
-                except Exception as error:
-                    out("mcp: %s unavailable: skipping malformed tool %r: %s"
-                        % (name, spec_tool, error))
-                    continue
-                if registry.get(tool.name) is not None:
-                    out("mcp: %s: tool name collision: %s already "
-                        "registered; skipping %s from %s"
-                        % (name, tool.name, tool.name, name))
-                    continue
-                registry.register(tool)
-                registered += 1
-        except BaseException as error:
-            # Never leak a started server on an unexpected failure.
+                continue
+            # Issue #37: registration is fail-soft per tool. A malformed
+            # spec is skipped (the server stays up for its valid tools),
+            # and a namespaced name collision keeps the first tool
+            # registered instead of silently overwriting it
+            # (tools.Registry.register overwrites by design, so the
+            # check lives here).
+            registered = 0
+            try:
+                for spec_tool in tools:
+                    try:
+                        tool = _as_tool(server, spec_tool)
+                    except Exception as error:
+                        out("mcp: %s unavailable: skipping malformed "
+                            "tool %r: %s" % (name, spec_tool, error))
+                        continue
+                    if registry.get(tool.name) is not None:
+                        out("mcp: %s: tool name collision: %s already "
+                            "registered; skipping %s from %s"
+                            % (name, tool.name, tool.name, name))
+                        continue
+                    registry.register(tool)
+                    registered += 1
+            except BaseException as error:
+                # Never leak a started server on an unexpected failure.
+                server.close()
+                if not isinstance(error, Exception):
+                    raise
+                out("mcp: %s unavailable: %s" % (name, error))
+                continue
+            opened.append(server)
+            out("mcp: %s -> %d tool(s)" % (name, registered))
+    except BaseException:
+        # Issue #57/#40: no leaked processes on failure. Wait for any
+        # in-flight starts, then close everything that started.
+        for thread in threads.values():
+            thread.join()
+        for server in started:
             server.close()
-            if not isinstance(error, Exception): [s.close() for s in opened]; raise
-            out("mcp: %s unavailable: %s" % (name, error))
-            continue
-        opened.append(server)
-        out("mcp: %s -> %d tool(s)" % (name, registered))
+        raise
+    for thread in threads.values():
+        thread.join()
     return opened

@@ -351,6 +351,41 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(latest.events(), [{"t": "user", "text": "second"}])
         self.assertEqual(Session.resume(self.sessions, first.id).id, first.id)
 
+    def test_resume_latest_skips_empty_newer_session(self):
+        # Issue #45: a newer zero-event file (e.g. left by a failed
+        # startup) must not hide the real previous conversation.
+        first = Session.create(self.sessions, "hello")
+        first.append({"t": "user", "text": "first"})
+        second = Session.create(self.sessions, "hello")
+        # second is lexicographically newer but has no events.
+        self.assertGreater(second.id, first.id)
+        latest = Session.resume(self.sessions, "latest")
+        self.assertEqual(latest.id, first.id)
+        self.assertEqual(latest.events(), [{"t": "user", "text": "first"}])
+
+    def test_resume_latest_skips_zero_event_file_with_only_blank_lines(self):
+        first = Session.create(self.sessions, "hello")
+        first.append({"t": "user", "text": "first"})
+        second = Session.create(self.sessions, "hello")
+        with open(second.path, "w") as handle:
+            handle.write("\n\n")
+        latest = Session.resume(self.sessions, "latest")
+        self.assertEqual(latest.id, first.id)
+
+    def test_resume_latest_raises_when_every_session_is_empty(self):
+        Session.create(self.sessions, "hello")
+        Session.create(self.sessions, "hello")
+        with self.assertRaises(FileNotFoundError):
+            Session.resume(self.sessions, "latest")
+
+    def test_explicit_resume_by_id_still_returns_an_empty_session(self):
+        # Issue #45 criterion 4: only "latest" skips empty files; an
+        # explicit id must still resolve to that (empty) session.
+        empty = Session.create(self.sessions, "hello")
+        resumed = Session.resume(self.sessions, empty.id)
+        self.assertEqual(resumed.id, empty.id)
+        self.assertEqual(resumed.events(), [])
+
     def test_events_are_json_lines(self):
         session = Session.create(self.sessions, "x")
         session.append({"t": "user", "text": "hi"})
