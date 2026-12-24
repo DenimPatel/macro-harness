@@ -219,6 +219,70 @@ class McpTests(unittest.TestCase):
         server.start()
         self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
 
+    def test_structured_content_only_result_is_returned_as_json(self):
+        # Issue #33 criterion 1: {"structuredContent": {"answer": 42}}
+        # with no content must not be dropped; text contains 42.
+        server = McpServer("srv", fake_server_config("structured"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        result = server.call("echo", {"text": "hi"})
+        self.assertIn("42", result)
+        self.assertIn("answer", result)
+
+    def test_structured_content_alongside_content_is_returned(self):
+        server = McpServer("srv", fake_server_config("structuredpluscontent"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        result = server.call("echo", {"text": "hi"})
+        self.assertIn("hello", result)
+        self.assertIn("42", result)
+
+    def test_string_result_is_returned_without_crashing(self):
+        # Issue #33 criterion 2: a string result returns that string.
+        server = McpServer("srv", fake_server_config("stringresult"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
+
+    def test_non_dict_result_is_returned_as_json_without_crashing(self):
+        server = McpServer("srv", fake_server_config("listresult"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        self.assertEqual(server.call("echo", {"text": "hi"}), "[1, 2, 3]")
+
+    def test_non_dict_content_blocks_are_skipped(self):
+        # Issue #33 criterion 2: non-dict blocks are skipped, dict
+        # text blocks still returned, no exception.
+        server = McpServer("srv", fake_server_config("badblocks"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        result = server.call("echo", {"text": "hi"})
+        self.assertEqual(result, "hi")
+
+    def test_is_error_prefixing_preserved_for_bad_blocks(self):
+        server = McpServer("srv", fake_server_config("badblockserror"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        self.assertEqual(server.call("echo", {"text": "hi"}), "error: boom")
+
+    def test_is_error_prefixing_preserved_for_structured_content(self):
+        server = McpServer("srv", fake_server_config("structurederror"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        result = server.call("echo", {"text": "hi"})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("42", result)
+
+
+    def test_non_utf8_stdout_line_does_not_kill_reader(self):
+        # Issue #30: b"\\xff\\xfe not utf8\\n" before replies must not
+        # kill the reader thread / surface as a misleading EOF.
+        server = McpServer("srv", fake_server_config("badutf8"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        tools = server.start()
+        self.assertEqual([t["name"] for t in tools], ["echo"])
+        self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
+
     def test_no_leaked_process_after_close(self):
         server = McpServer("flood", fake_server_config("flood"), self.root, timeout=5)
         server.start()

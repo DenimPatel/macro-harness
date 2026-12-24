@@ -72,6 +72,82 @@ class ToolTests(unittest.TestCase):
         self.assertIn("must not be empty",
                       self.call("edit_file", path="a.txt", old_string="", new_string="y"))
 
+    # Issue #32: common bad calls return "error:" strings, never raise.
+    def test_read_missing_file_returns_error(self):
+        result = self.call("read_file", path="nope.txt")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("nope.txt", result)
+
+    def test_read_directory_returns_error(self):
+        os.mkdir(os.path.join(self.root, "adir"))
+        result = self.call("read_file", path="adir")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("directory", result)
+
+    def test_read_non_int_offset_returns_error(self):
+        self.call("write_file", path="a.txt", content="one\ntwo\n")
+        for bad in ("x", 1.5, [1], True):
+            with self.subTest(offset=bad):
+                result = self.call("read_file", path="a.txt", offset=bad)
+                self.assertTrue(result.startswith("error:"), result)
+                self.assertIn("offset", result)
+
+    def test_read_non_int_limit_returns_error(self):
+        self.call("write_file", path="a.txt", content="one\ntwo\n")
+        for bad in ("x", 1.5, [1], True):
+            with self.subTest(limit=bad):
+                result = self.call("read_file", path="a.txt", limit=bad)
+                self.assertTrue(result.startswith("error:"), result)
+                self.assertIn("limit", result)
+
+    def test_read_negative_limit_returns_error(self):
+        self.call("write_file", path="a.txt", content="one\ntwo\n")
+        result = self.call("read_file", path="a.txt", limit=-1)
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("limit", result)
+
+    def test_read_negative_offset_clamps_to_zero(self):
+        self.call("write_file", path="a.txt", content="one\ntwo\n")
+        self.assertEqual(self.call("read_file", path="a.txt", offset=-5),
+                         "one\ntwo\n")
+
+    def test_write_none_or_non_str_content_returns_error(self):
+        for bad in (None, 123, b"bytes", ["x"]):
+            with self.subTest(content=bad):
+                result = self.call("write_file", path="b.txt", content=bad)
+                self.assertTrue(result.startswith("error:"), result)
+                self.assertIn("content", result)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "b.txt")))
+
+    def test_write_missing_content_returns_error(self):
+        result = self.call("write_file", path="b.txt")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("content", result)
+
+    def test_write_to_directory_returns_error(self):
+        os.mkdir(os.path.join(self.root, "adir"))
+        result = self.call("write_file", path="adir", content="x")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("directory", result)
+
+    def test_edit_missing_file_returns_error(self):
+        result = self.call("edit_file", path="nope.txt",
+                           old_string="a", new_string="b")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("nope.txt", result)
+
+    def test_edit_non_str_old_or_new_returns_error(self):
+        self.call("write_file", path="a.txt", content="hello")
+        for kwargs in ({"old_string": 123, "new_string": "y"},
+                       {"old_string": None, "new_string": "y"},
+                       {"old_string": "hello", "new_string": None},
+                       {"old_string": "hello", "new_string": 42}):
+            with self.subTest(kwargs=kwargs):
+                result = self.call("edit_file", path="a.txt", **kwargs)
+                self.assertTrue(result.startswith("error:"), result)
+        # The file is untouched by the rejected edits.
+        self.assertEqual(self.call("read_file", path="a.txt"), "hello")
+
     def test_bash_runs_in_the_workspace(self):
         self.assertIn(self.root, self.call("run_bash", command="pwd"))
 

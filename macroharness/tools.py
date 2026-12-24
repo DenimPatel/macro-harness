@@ -135,15 +135,28 @@ class Containment:
         return env
 
 
-def _read_file(containment, path, offset=0, limit=None):
+def _read_file(containment, path=None, offset=0, limit=None):
     full, error = containment.resolve(path)
     if error:
         return error
-    start = max(int(offset or 0), 0)
+    # Issue #32: bad argument types / values are tool results, not crashes.
+    # offset=None keeps the old "or 0" behaviour; a negative offset clamps
+    # to 0. limit=None/0 means "no limit" (existing behaviour); a negative
+    # limit is an error instead of silently reading one line.
+    if offset is None:
+        offset = 0
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        return "error: offset must be an integer, got %r" % (offset,)
+    start = max(offset, 0)
+    if limit is not None and (isinstance(limit, bool)
+                              or not isinstance(limit, int)):
+        return "error: limit must be an integer, got %r" % (limit,)
     if limit in (None, 0):
         want = None
+    elif limit < 0:
+        return "error: limit must not be negative, got %d" % limit
     else:
-        want = max(int(limit), 0)
+        want = limit
     parts = []
     total = 0
     skipped = 0
@@ -152,27 +165,32 @@ def _read_file(containment, path, offset=0, limit=None):
     # Issue #24: stream line by line instead of readlines(). Skipped lines
     # are not stored, reading stops once `limit` lines are taken, and the
     # returned text is capped at MAX_READ_FILE_BYTES.
-    with open(full, "r", encoding="utf-8", errors="replace") as handle:
-        while True:
-            line = handle.readline()
-            if not line:
-                break
-            if skipped < start:
-                skipped += 1
-                continue
-            encoded = line.encode("utf-8", "replace")
-            if total + len(encoded) > MAX_READ_FILE_BYTES:
-                remaining = MAX_READ_FILE_BYTES - total
-                if remaining > 0:
-                    parts.append(encoded[:remaining].decode(
-                        "utf-8", "replace"))
-                truncated = True
-                break
-            parts.append(line)
-            total += len(encoded)
-            taken += 1
-            if want is not None and taken >= want:
-                break
+    if os.path.isdir(full):
+        return "error: %s is a directory" % path
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as handle:
+            while True:
+                line = handle.readline()
+                if not line:
+                    break
+                if skipped < start:
+                    skipped += 1
+                    continue
+                encoded = line.encode("utf-8", "replace")
+                if total + len(encoded) > MAX_READ_FILE_BYTES:
+                    remaining = MAX_READ_FILE_BYTES - total
+                    if remaining > 0:
+                        parts.append(encoded[:remaining].decode(
+                            "utf-8", "replace"))
+                    truncated = True
+                    break
+                parts.append(line)
+                total += len(encoded)
+                taken += 1
+                if want is not None and taken >= want:
+                    break
+    except OSError as exc:
+        return "error: cannot read %s: %s" % (path, exc)
     if not parts and not truncated and start:
         return "error: offset %d is past the end of %s" % (start, path)
     result = "".join(parts)
@@ -182,34 +200,58 @@ def _read_file(containment, path, offset=0, limit=None):
     return result
 
 
-def _write_file(containment, path, content):
+def _write_file(containment, path=None, content=None):
     full, error = containment.resolve(path)
     if error:
         return error
-    parent = os.path.dirname(full)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(full, "w", encoding="utf-8") as handle:
-        handle.write(content)
+    # Issue #32: None / non-str content (including a missing argument,
+    # which now defaults to None) is an error string, not a TypeError.
+    if not isinstance(content, str):
+        return "error: content must be a string, got %r" % (content,)
+    if os.path.isdir(full):
+        return "error: %s is a directory" % path
+    try:
+        parent = os.path.dirname(full)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(full, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    except OSError as exc:
+        return "error: cannot write %s: %s" % (path, exc)
     return "wrote %d bytes to %s" % (len(content.encode()), path)
 
 
-def _edit_file(containment, path, old_string, new_string, replace_all=False):
+def _edit_file(containment, path=None, old_string=None, new_string=None,
+               replace_all=False):
     full, error = containment.resolve(path)
     if error:
         return error
+    # Issue #32: non-str old/new (including missing arguments, which now
+    # default to None) are error strings, not TypeErrors from count/replace.
+    if not isinstance(old_string, str):
+        return "error: old_string must be a string, got %r" % (old_string,)
+    if not isinstance(new_string, str):
+        return "error: new_string must be a string, got %r" % (new_string,)
     if not old_string:
         return "error: old_string must not be empty"
-    with open(full, "r", encoding="utf-8") as handle:
-        text = handle.read()
+    if os.path.isdir(full):
+        return "error: %s is a directory" % path
+    try:
+        with open(full, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError as exc:
+        return "error: cannot read %s: %s" % (path, exc)
     occurrences = text.count(old_string)
     if occurrences == 0:
         return "error: old_string not found in %s" % path
     if occurrences > 1 and not replace_all:
         return ("error: old_string appears %d times in %s; include more context "
                 "or pass replace_all=true" % (occurrences, path))
-    with open(full, "w", encoding="utf-8") as handle:
-        handle.write(text.replace(old_string, new_string))
+    try:
+        with open(full, "w", encoding="utf-8") as handle:
+            handle.write(text.replace(old_string, new_string))
+    except OSError as exc:
+        return "error: cannot write %s: %s" % (path, exc)
     return "replaced %d occurrence(s) in %s" % (occurrences if replace_all else 1, path)
 
 

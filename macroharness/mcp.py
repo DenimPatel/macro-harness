@@ -57,7 +57,13 @@ class McpServer:
         self.process = subprocess.Popen(
             command, cwd=self.root, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1,
+            # Issue #30: decode tolerantly. Strict decoding raised
+            # UnicodeDecodeError (a ValueError) in _read_stdout on one
+            # non-UTF-8 byte, killing the reader and surfacing as a
+            # misleading EOF. With "replace" the bad line becomes
+            # U+FFFD-laden text, fails JSON parsing, and is skipped
+            # like any other non-JSON line; valid replies still parse.
+            text=True, bufsize=1, encoding="utf-8", errors="replace",
         )
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stdout_thread.start()
@@ -194,13 +200,35 @@ class McpServer:
 
     def call(self, tool_name, arguments):
         result = self._request("tools/call",
-                               {"name": tool_name, "arguments": arguments}) or {}
+                               {"name": tool_name, "arguments": arguments})
+        # Issue #33: a result need not be an object. A string result is
+        # returned as-is; any other non-object (list, number, ...) is
+        # JSON-encoded; None (no result) stays empty, as before.
+        if isinstance(result, str):
+            return result
+        if result is None:
+            return ""
+        if not isinstance(result, dict):
+            return json.dumps(result)
         parts = []
-        for block in result.get("content") or []:
+        content = result.get("content")
+        if isinstance(content, dict):
+            content = [content]
+        elif not isinstance(content, list):
+            content = []
+        for block in content:
+            # Issue #33: non-object content blocks are skipped, not fatal.
+            if not isinstance(block, dict):
+                continue
             if block.get("type") == "text":
-                parts.append(block.get("text") or "")
+                value = block.get("text") or ""
+                parts.append(value if isinstance(value, str)
+                             else json.dumps(value))
             else:
                 parts.append(json.dumps(block))
+        # Issue #33: structuredContent-only results must not be dropped.
+        if result.get("structuredContent") is not None:
+            parts.append(json.dumps(result["structuredContent"]))
         text = "\n".join(parts)
         if result.get("isError"):
             return "error: %s" % text
