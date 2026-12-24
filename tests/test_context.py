@@ -68,6 +68,72 @@ class EstimateTests(unittest.TestCase):
                       "tool_calls": [{"function": {"arguments": "x" * 40}}]}]
         self.assertGreater(context.estimate_tokens(with_call), 0)
 
+    def test_list_content_counts_like_the_joined_string(self):
+        # Issue #23: list content must not collapse to its element count.
+        listed = [{"role": "assistant", "content": ["x" * 100, "y" * 100]}]
+        joined = [{"role": "assistant", "content": "x" * 100 + "y" * 100}]
+        self.assertEqual(context.estimate_tokens(listed),
+                         context.estimate_tokens(joined))
+        self.assertEqual(context.estimate_tokens(listed), 50)
+
+    def test_dict_part_content_counts_its_text(self):
+        listed = [{"role": "assistant",
+                   "content": [{"type": "text", "text": "x" * 100}]}]
+        self.assertEqual(context.estimate_tokens(listed), 25)
+
+    def test_non_string_content_does_not_raise(self):
+        # Issue #23: str/list/None/int (and other scalars) must not raise.
+        for content in (None, 123, 0, 12.5, True, ["Hel", "lo"], [{"text": "hi"}]):
+            with self.subTest(content=content):
+                self.assertIsInstance(
+                    context.estimate_tokens(
+                        [{"role": "assistant", "content": content}]), int)
+        self.assertEqual(
+            context.estimate_tokens([{"role": "assistant", "content": None}]), 0)
+        self.assertGreater(
+            context.estimate_tokens([{"role": "assistant", "content": 123}]), 0)
+
+    def test_non_dict_tool_calls_do_not_raise(self):
+        for calls in ("nope", 123, ["nope"], [123], [{"function": "nope"}]):
+            with self.subTest(tool_calls=calls):
+                self.assertIsInstance(
+                    context.estimate_tokens(
+                        [{"role": "assistant", "content": "hi",
+                          "tool_calls": calls}]), int)
+
+
+class RenderTests(unittest.TestCase):
+    def test_render_joins_list_content(self):
+        # Issue #23: render must show the joined text, not the repr.
+        rendered = context.render(
+            [{"role": "assistant", "content": ["Hel", "lo"]}])
+        self.assertEqual(rendered, "assistant: Hello")
+
+    def test_render_handles_int_and_none_content(self):
+        self.assertEqual(
+            context.render([{"role": "assistant", "content": 123}]),
+            "assistant: 123")
+        self.assertEqual(
+            context.render([{"role": "assistant", "content": None}]),
+            "assistant: ")
+
+    def test_render_handles_non_dict_tool_calls(self):
+        # Issue #23: a non-list tool_calls, non-dict entries, or a
+        # non-dict "function" must not raise AttributeError.
+        for calls in ("nope", 123, ["nope", 123, None],
+                      [{"function": "nope"}], [{"function": None}]):
+            with self.subTest(tool_calls=calls):
+                rendered = context.render(
+                    [{"role": "assistant", "content": "hi",
+                      "tool_calls": calls}])
+                self.assertIn("assistant: hi", rendered)
+
+    def test_render_truncates_long_list_content(self):
+        rendered = context.render(
+            [{"role": "assistant", "content": ["x" * 2000]}])
+        self.assertIn("... [truncated]", rendered)
+        self.assertNotIn("x" * 2000, rendered)
+
 
 class FoldBoundaryTests(unittest.TestCase):
     def test_short_conversations_are_not_folded(self):
@@ -203,6 +269,16 @@ class CompactTests(unittest.TestCase):
         self.assertIn("tool_calls", new_messages[2])
         self.assertLess(event["tokens_after"], event["tokens_before"])
 
+    def test_compaction_handles_list_summary_content(self):
+        # Issue #23: a summarizer returning list content must not crash
+        # compaction on .strip().
+        messages = padded(conversation())
+        model = ScriptedModel([assistant(["handover", " notes"])])
+        new_messages, event = context.compact(
+            messages, model, context.Accounting())
+        self.assertIsNotNone(event)
+        self.assertIn("handover notes", new_messages[1]["content"])
+
     def test_compaction_keeps_a_tool_pair_whole(self):
         messages = conversation_with_a_tool_pair()
         new_messages, event = context.compact(
@@ -224,6 +300,77 @@ class AccountingTests(unittest.TestCase):
         accounting.add({}, [{"role": "user", "content": "a" * 40}], assistant("b" * 40))
         self.assertEqual(accounting.prompt_tokens, 10)
         self.assertEqual(accounting.completion_tokens, 10)
+
+    def test_non_dict_usage_falls_back_to_the_estimate(self):
+        # Issue #27: ["x"] / "str" / 42 used to raise AttributeError in
+        # Accounting.add (usage.get on a non-dict). Treat as missing.
+        for usage in (["x"], "str", 42, 5.5, True):
+            with self.subTest(usage=usage):
+                accounting = context.Accounting()
+                accounting.add(usage, [{"role": "user", "content": "a" * 40}],
+                               assistant("b" * 40))
+                self.assertEqual(
+                    (accounting.prompt_tokens, accounting.completion_tokens),
+                    (10, 10))
+                self.assertEqual(accounting.last_prompt, 10)
+
+    def test_non_int_prompt_tokens_fall_back_to_the_estimate(self):
+        # Issue #27: "5" used to raise TypeError, True counted as 1,
+        # 5.5 corrupted the totals. Non-int / bool prompt_tokens is
+        # treated as missing usage, so the estimate is used instead.
+        for usage in ({"prompt_tokens": "5"}, {"prompt_tokens": 5.5},
+                      {"prompt_tokens": 5.0}, {"prompt_tokens": True},
+                      {"prompt_tokens": False}):
+            with self.subTest(usage=usage):
+                accounting = context.Accounting()
+                accounting.add(usage, [{"role": "user", "content": "a" * 40}],
+                               assistant("b" * 40))
+                self.assertEqual(
+                    (accounting.prompt_tokens, accounting.completion_tokens),
+                    (10, 10))
+                self.assertEqual(accounting.last_prompt, 10)
+
+    def test_negative_prompt_tokens_fall_back_to_the_estimate(self):
+        # Issue #27: -100 used to drive the total negative.
+        accounting = context.Accounting()
+        accounting.add({"prompt_tokens": -100, "completion_tokens": 2},
+                       [{"role": "user", "content": "a" * 40}],
+                       assistant("b" * 40))
+        self.assertEqual(
+            (accounting.prompt_tokens, accounting.completion_tokens), (10, 10))
+        self.assertEqual(accounting.total, 20)
+
+    def test_invalid_completion_tokens_fall_back_to_the_estimate(self):
+        # Issue #27: an invalid completion_tokens invalidates the whole
+        # usage payload; nothing invalid is added and the estimate wins.
+        for usage in ({"prompt_tokens": 100, "completion_tokens": "20"},
+                      {"prompt_tokens": 100, "completion_tokens": -1},
+                      {"prompt_tokens": 100, "completion_tokens": True},
+                      {"prompt_tokens": 100, "completion_tokens": 2.5}):
+            with self.subTest(usage=usage):
+                accounting = context.Accounting()
+                accounting.add(usage, [{"role": "user", "content": "a" * 40}],
+                               assistant("b" * 40))
+                self.assertEqual(
+                    (accounting.prompt_tokens, accounting.completion_tokens),
+                    (10, 10))
+
+    def test_zero_and_missing_completion_tokens_are_valid_usage(self):
+        # Backward compat: 0 is a valid count (not missing), and a
+        # missing completion_tokens counts as 0, as before.
+        accounting = context.Accounting()
+        accounting.add({"prompt_tokens": 0, "completion_tokens": 0},
+                       [{"role": "user", "content": "a" * 40}],
+                       assistant("b" * 40))
+        self.assertEqual(
+            (accounting.prompt_tokens, accounting.completion_tokens), (0, 0))
+        self.assertEqual(accounting.last_prompt, 0)
+        accounting = context.Accounting()
+        accounting.add({"prompt_tokens": 100},
+                       [{"role": "user", "content": "a" * 40}],
+                       assistant("b" * 40))
+        self.assertEqual(
+            (accounting.prompt_tokens, accounting.completion_tokens), (100, 0))
 
     def test_cost_is_reported_for_known_models_only(self):
         accounting = context.Accounting("deepseek-chat")

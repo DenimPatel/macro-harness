@@ -12,7 +12,7 @@ boundary exists.
 
 import json
 
-from .model import ModelError
+from .model import ModelError, sanitize_usage
 
 CHARS_PER_TOKEN = 4
 CONTEXT_LIMIT = 64_000
@@ -31,13 +31,55 @@ SUMMARY_PROMPT = (
 )
 
 
+def _content_text(content):
+    """Best-effort text for a message ``content``; never raises.
+
+    Providers may send a string, a list of parts (plain strings or
+    ``{"type": "text", "text": ...}`` dicts), None, or (malformed) a
+    scalar such as an int. Counting/rendering must survive all of these:
+    list parts contribute their text, anything else its ``str()``.
+    This is deliberately lenient, unlike ``model._delta_text`` which
+    rejects malformed payloads with ``ModelError``.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        parts = []
+        for item in content:
+            if item is None:
+                continue
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+                elif text is not None:
+                    parts.append(str(text))
+                # A part without text (e.g. an image) contributes no text.
+            else:
+                parts.append(str(item))
+        return "".join(parts)
+    return str(content)
+
+
 def estimate_tokens(messages):
     """A character-count estimate, used when the provider sends no usage."""
     characters = 0
-    for message in messages:
-        characters += len(message.get("content") or "")
-        for call in message.get("tool_calls") or []:
-            characters += len(json.dumps(call))
+    for message in messages or []:
+        if not isinstance(message, dict):
+            characters += len(str(message))
+            continue
+        characters += len(_content_text(message.get("content")))
+        calls = message.get("tool_calls")
+        if calls:
+            if isinstance(calls, (list, tuple)):
+                for call in calls:
+                    characters += len(json.dumps(call, default=str))
+            else:
+                characters += len(json.dumps(calls, default=str))
     return (characters + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
 
 
@@ -57,10 +99,15 @@ class Accounting:
 
     def add(self, usage, request_messages, reply=None):
         self.calls += 1
-        if usage and usage.get("prompt_tokens") is not None:
-            self.prompt_tokens += usage.get("prompt_tokens") or 0
+        # Issue #27: validate provider usage before trusting it.
+        # Non-dict, non-int, bool or negative counts are treated as
+        # missing usage, so the estimate below is used and nothing
+        # invalid is added. Valid provider usage still wins.
+        usage = sanitize_usage(usage)
+        if usage:
+            self.prompt_tokens += usage["prompt_tokens"]
             self.completion_tokens += usage.get("completion_tokens") or 0
-            self.last_prompt = usage.get("prompt_tokens") or 0
+            self.last_prompt = usage["prompt_tokens"]
             return
         self.last_prompt = estimate_tokens(request_messages)
         self.prompt_tokens += self.last_prompt
@@ -114,18 +161,32 @@ def fold_boundary(messages, keep_recent=KEEP_RECENT):
 
 def render(messages, per_message=SUMMARY_MAX_CHARS_PER_MESSAGE):
     lines = []
-    for message in messages:
+    for message in messages or []:
+        if not isinstance(message, dict):
+            lines.append("?: %s" % _content_text(message))
+            continue
         role = message.get("role", "?")
-        body = message.get("content") or ""
+        body = _content_text(message.get("content"))
         if len(body) > per_message:
             body = body[:per_message] + "... [truncated]"
-        calls = message.get("tool_calls") or []
+        calls = message.get("tool_calls")
         if calls:
-            body += "\n" + "\n".join(
-                "tool_call %s(%s)" % (call.get("function", {}).get("name"),
-                                      call.get("function", {}).get("arguments"))
-                for call in calls
-            )
+            if not isinstance(calls, (list, tuple)):
+                calls = [calls]
+            rendered = []
+            for call in calls:
+                if isinstance(call, dict):
+                    function = call.get("function")
+                    if isinstance(function, dict):
+                        name = function.get("name")
+                        arguments = function.get("arguments")
+                    else:
+                        name = None
+                        arguments = function
+                    rendered.append("tool_call %s(%s)" % (name, arguments))
+                else:
+                    rendered.append("tool_call %s(%s)" % (None, call))
+            body += "\n" + "\n".join(rendered)
         lines.append("%s: %s" % (role, body))
     return "\n\n".join(lines)
 
@@ -155,7 +216,7 @@ def compact(messages, model, accounting, budget=None):
         # turn (auto-compact) or the REPL (/compact). Leave messages intact.
         return messages, None
     accounting.add(completion.usage, request, completion.message)
-    summary = (completion.message.get("content") or "").strip()
+    summary = _content_text(completion.message.get("content")).strip()
     if not summary:
         return messages, None
     summary_message = {"role": "system",

@@ -10,10 +10,18 @@ import json
 import os
 import signal
 import subprocess
+import threading
+import time
 
-from .permissions import PolicyError
+from .permissions import PolicyError, env_allow_entry_problem, validate_env_allow
 
 MAX_TOOL_OUTPUT = 8000
+# Issue #24: bound memory before the downstream truncate() in loop.py.
+# _run_bash keeps at most this many bytes per stream (head + tail);
+# _read_file returns at most this many bytes.
+MAX_BASH_STREAM_BYTES = 1024 * 1024
+MAX_READ_FILE_BYTES = 1024 * 1024
+_STREAM_CHUNK_BYTES = 65536
 ENV_ALLOW = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR")
 
 
@@ -103,6 +111,10 @@ class Containment:
             if not isinstance(item, str):
                 raise PolicyError(
                     "env_allow entries must be strings, got %r" % (item,))
+        # Issue #25: defense in depth -- Containment is constructed
+        # directly in tests/embeddings too, so it refuses the same
+        # empty / "=" / whitespace / loader entries load_policy does.
+        validate_env_allow(env_allow)
         self.env_allow = env_allow
 
     def resolve(self, path):
@@ -114,56 +126,184 @@ class Containment:
     def env(self):
         env = {key: os.environ[key] for key in ENV_ALLOW if key in os.environ}
         for key in self.env_allow:
+            # Issue #25: never hand a loader (or malformed) name to a
+            # child, even if env_allow was mutated after construction.
+            if not isinstance(key, str) or env_allow_entry_problem(key):
+                continue
             if key in os.environ:
                 env[key] = os.environ[key]
         return env
 
 
-def _read_file(containment, path, offset=0, limit=None):
+def _read_file(containment, path=None, offset=0, limit=None):
     full, error = containment.resolve(path)
     if error:
         return error
-    with open(full, "r", encoding="utf-8", errors="replace") as handle:
-        lines = handle.readlines()
-    start = max(int(offset or 0), 0)
+    # Issue #32: bad argument types / values are tool results, not crashes.
+    # offset=None keeps the old "or 0" behaviour; a negative offset clamps
+    # to 0. limit=None/0 means "no limit" (existing behaviour); a negative
+    # limit is an error instead of silently reading one line.
+    if offset is None:
+        offset = 0
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        return "error: offset must be an integer, got %r" % (offset,)
+    start = max(offset, 0)
+    if limit is not None and (isinstance(limit, bool)
+                              or not isinstance(limit, int)):
+        return "error: limit must be an integer, got %r" % (limit,)
     if limit in (None, 0):
-        chunk = lines[start:]
+        want = None
+    elif limit < 0:
+        return "error: limit must not be negative, got %d" % limit
     else:
-        chunk = lines[start:start + int(limit)]
-    if not chunk and start:
+        want = limit
+    parts = []
+    total = 0
+    skipped = 0
+    taken = 0
+    truncated = False
+    # Issue #24: stream line by line instead of readlines(). Skipped lines
+    # are not stored, reading stops once `limit` lines are taken, and the
+    # returned text is capped at MAX_READ_FILE_BYTES.
+    if os.path.isdir(full):
+        return "error: %s is a directory" % path
+    try:
+        with open(full, "r", encoding="utf-8", errors="replace") as handle:
+            while True:
+                line = handle.readline()
+                if not line:
+                    break
+                if skipped < start:
+                    skipped += 1
+                    continue
+                encoded = line.encode("utf-8", "replace")
+                if total + len(encoded) > MAX_READ_FILE_BYTES:
+                    remaining = MAX_READ_FILE_BYTES - total
+                    if remaining > 0:
+                        parts.append(encoded[:remaining].decode(
+                            "utf-8", "replace"))
+                    truncated = True
+                    break
+                parts.append(line)
+                total += len(encoded)
+                taken += 1
+                if want is not None and taken >= want:
+                    break
+    except OSError as exc:
+        return "error: cannot read %s: %s" % (path, exc)
+    if not parts and not truncated and start:
         return "error: offset %d is past the end of %s" % (start, path)
-    return "".join(chunk)
+    result = "".join(parts)
+    if truncated:
+        result += ("\n... [bytes truncated: output exceeds %d byte cap] ...\n"
+                   % MAX_READ_FILE_BYTES)
+    return result
 
 
-def _write_file(containment, path, content):
+def _write_file(containment, path=None, content=None):
     full, error = containment.resolve(path)
     if error:
         return error
-    parent = os.path.dirname(full)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    with open(full, "w", encoding="utf-8") as handle:
-        handle.write(content)
+    # Issue #32: None / non-str content (including a missing argument,
+    # which now defaults to None) is an error string, not a TypeError.
+    if not isinstance(content, str):
+        return "error: content must be a string, got %r" % (content,)
+    if os.path.isdir(full):
+        return "error: %s is a directory" % path
+    try:
+        parent = os.path.dirname(full)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(full, "w", encoding="utf-8") as handle:
+            handle.write(content)
+    except OSError as exc:
+        return "error: cannot write %s: %s" % (path, exc)
     return "wrote %d bytes to %s" % (len(content.encode()), path)
 
 
-def _edit_file(containment, path, old_string, new_string, replace_all=False):
+def _edit_file(containment, path=None, old_string=None, new_string=None,
+               replace_all=False):
     full, error = containment.resolve(path)
     if error:
         return error
+    # Issue #32: non-str old/new (including missing arguments, which now
+    # default to None) are error strings, not TypeErrors from count/replace.
+    if not isinstance(old_string, str):
+        return "error: old_string must be a string, got %r" % (old_string,)
+    if not isinstance(new_string, str):
+        return "error: new_string must be a string, got %r" % (new_string,)
     if not old_string:
         return "error: old_string must not be empty"
-    with open(full, "r", encoding="utf-8") as handle:
-        text = handle.read()
+    if os.path.isdir(full):
+        return "error: %s is a directory" % path
+    try:
+        with open(full, "r", encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError as exc:
+        return "error: cannot read %s: %s" % (path, exc)
     occurrences = text.count(old_string)
     if occurrences == 0:
         return "error: old_string not found in %s" % path
     if occurrences > 1 and not replace_all:
         return ("error: old_string appears %d times in %s; include more context "
                 "or pass replace_all=true" % (occurrences, path))
-    with open(full, "w", encoding="utf-8") as handle:
-        handle.write(text.replace(old_string, new_string))
+    try:
+        with open(full, "w", encoding="utf-8") as handle:
+            handle.write(text.replace(old_string, new_string))
+    except OSError as exc:
+        return "error: cannot write %s: %s" % (path, exc)
     return "replaced %d occurrence(s) in %s" % (occurrences if replace_all else 1, path)
+
+
+class _CappedBuffer:
+    """Keep only the first and last halves of a stream, up to `cap` bytes.
+
+    Bytes beyond the cap are counted and discarded as they arrive, so a
+    command emitting unbounded output never buffers it all in memory.
+    """
+
+    def __init__(self, cap=MAX_BASH_STREAM_BYTES):
+        self.cap = cap
+        self.head = bytearray()
+        self.tail = bytearray()
+        self.total = 0
+
+    def add(self, chunk):
+        if not chunk:
+            return
+        self.total += len(chunk)
+        half = self.cap // 2
+        if len(self.head) < half:
+            take = min(half - len(self.head), len(chunk))
+            self.head.extend(chunk[:take])
+            chunk = chunk[take:]
+        if chunk:
+            self.tail.extend(chunk)
+            excess = len(self.tail) - (self.cap - half)
+            if excess > 0:
+                del self.tail[:excess]
+
+    @property
+    def truncated(self):
+        return self.total > self.cap
+
+    def text(self):
+        if not self.truncated:
+            return bytes(self.head + self.tail).decode("utf-8", "replace")
+        marker = "\n... [%d bytes truncated] ...\n" % (self.total - self.cap)
+        return (bytes(self.head).decode("utf-8", "replace") + marker
+                + bytes(self.tail).decode("utf-8", "replace"))
+
+
+def _drain_stream(stream, buffer):
+    try:
+        while True:
+            chunk = stream.read1(_STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            buffer.add(chunk)
+    except (OSError, ValueError):
+        pass
 
 
 def _run_bash(containment, command):
@@ -172,22 +312,72 @@ def _run_bash(containment, command):
         kwargs["start_new_session"] = True
     process = subprocess.Popen(
         command, shell=True, cwd=containment.root, env=containment.env(),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        encoding="utf-8", errors="replace", **kwargs
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs
     )
+    # Issue #24: drain both pipes incrementally into capped buffers
+    # instead of communicate(), which buffered all output in memory.
+    stdout_buffer = _CappedBuffer()
+    stderr_buffer = _CappedBuffer()
+    threads = [
+        threading.Thread(target=_drain_stream,
+                         args=(process.stdout, stdout_buffer), daemon=True),
+        threading.Thread(target=_drain_stream,
+                         args=(process.stderr, stderr_buffer), daemon=True),
+    ]
+    for thread in threads:
+        thread.start()
+    # The whole operation -- leader exit *and* pipe EOF -- is bounded by
+    # the timeout, as communicate(timeout=...) bounded it. A background
+    # child that inherits stdout/stderr can outlive the leader and hold
+    # the pipes open; joining the drain threads without a deadline would
+    # block until it exits, so join only with the time remaining.
+    deadline = time.monotonic() + containment.timeout
+    timed_out = False
     try:
-        stdout, stderr = process.communicate(timeout=containment.timeout)
+        process.wait(timeout=max(deadline - time.monotonic(), 0))
     except subprocess.TimeoutExpired:
+        timed_out = True
+    if not timed_out:
+        for thread in threads:
+            thread.join(timeout=max(deadline - time.monotonic(), 0))
+            if thread.is_alive():
+                timed_out = True
+                break
+    if timed_out:
         if os.name != "nt":
+            # start_new_session makes the leader a session/group leader,
+            # so its pid is the pgid. getpgid() fails once the leader has
+            # exited (e.g. a background child holding the pipes), which
+            # would silently skip the kill -- fall back to the pid.
             try:
-                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                pgid = os.getpgid(process.pid)
+            except (ProcessLookupError, PermissionError):
+                pgid = process.pid
+            try:
+                os.killpg(pgid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
         else:
             process.kill()
-        process.communicate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        for stream in (process.stdout, process.stderr):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+        for thread in threads:
+            thread.join(timeout=5)
         return "error: command timed out after %ds" % containment.timeout
-    return "exit %d\nstdout:\n%s\nstderr:\n%s" % (process.returncode, stdout, stderr)
+    for stream in (process.stdout, process.stderr):
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+    return "exit %d\nstdout:\n%s\nstderr:\n%s" % (
+        process.returncode, stdout_buffer.text(), stderr_buffer.text())
 
 
 def default_registry(containment):

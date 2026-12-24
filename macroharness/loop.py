@@ -67,6 +67,14 @@ class Harness:
         self.last_reply = ""
         self.last_steps = 0
         self.last_turn_tokens = 0
+        # Auto-compact throttle (issue #35): message count at the last
+        # failed auto-compact, and whether it already failed this turn.
+        # A failed fold is not retried on later steps of the same turn
+        # (the count grows every tool step, so count alone would retry
+        # every step); it is retried on a later turn once the count has
+        # changed since the failure. Manual /compact bypasses this.
+        self._auto_compact_failed_at = None
+        self._auto_compact_failed_this_turn = False
 
         self.messages = session.messages()
         if not self.messages:
@@ -80,6 +88,10 @@ class Harness:
     def run_user_turn(self, user_text):
         """micro's outer loop body, plus budget, accounting and compaction."""
         start_tokens = self.accounting.total
+        self._auto_compact_failed_this_turn = False
+        if (self._auto_compact_failed_at is not None
+                and len(self.messages) != self._auto_compact_failed_at):
+            self._auto_compact_failed_at = None
         self.messages.append({"role": "user", "content": user_text})
         self.session.append({"t": "user", "text": user_text})
         reply = None
@@ -93,7 +105,9 @@ class Harness:
                 reply = "[stopped: token budget reached (%d/%d)]" % (
                     self.accounting.total, self.budget)
                 break
-            if context.estimate_tokens(self.messages) > context.COMPACT_AT:
+            if (context.estimate_tokens(self.messages) > context.COMPACT_AT
+                    and not self._auto_compact_failed_this_turn
+                    and len(self.messages) != self._auto_compact_failed_at):
                 self.compact_context()
 
             completion = self.model.complete(
@@ -136,12 +150,47 @@ class Harness:
     def _run_tool_calls(self, calls):
         # Authorize everything first, serially and in order: a prompt is a
         # conversation with a human, and humans do not run four at a time.
+        # A malformed entry is a tool result, not a crash: the assistant
+        # message is already logged verbatim, so every entry still needs
+        # exactly one paired result or the pair dangles (issue #28).
+        if not isinstance(calls, list):
+            calls = [calls]
         plans = []
         for call in calls:
-            function = call.get("function") or {}
-            name = function.get("name") or ""
-            arguments, error = decode_args(function.get("arguments"))
-            plans.append({"call": call, "name": name, "arguments": arguments,
+            name = ""
+            arguments = None
+            error = None
+            call_id = ""
+            if not isinstance(call, dict):
+                error = "malformed tool_call: %r" % (call,)
+            else:
+                raw_id = call.get("id")
+                call_id = raw_id if isinstance(raw_id, str) else ""
+                function = call.get("function")
+                if function is None:
+                    function = {}
+                if not isinstance(function, dict):
+                    error = "malformed tool_call function: %r" % (function,)
+                else:
+                    raw_name = function.get("name")
+                    if raw_name is None:
+                        name = ""
+                    elif isinstance(raw_name, str):
+                        name = raw_name
+                    else:
+                        error = "malformed tool_call name: %r" % (raw_name,)
+                    raw_arguments = function.get("arguments")
+                    if isinstance(raw_arguments, dict):
+                        arguments = raw_arguments
+                    elif raw_arguments is None or isinstance(raw_arguments, str):
+                        arguments, decode_error = decode_args(raw_arguments)
+                        if error is None:
+                            error = decode_error
+                    elif error is None:
+                        error = ("malformed tool_call arguments: %r"
+                                 % (raw_arguments,))
+            plans.append({"call": call, "call_id": call_id, "name": name,
+                          "arguments": arguments,
                           "error": error, "tool": self.registry.get(name),
                           "decision": None, "result": None, "ms": None,
                           "done": False})
@@ -199,7 +248,7 @@ class Harness:
         # Invariant 2: exactly one result per call, appended in call order.
         for plan in plans:
             content = truncate(str(plan["result"]))
-            call_id = plan["call"].get("id") or ""
+            call_id = plan["call_id"]
             self.messages.append({"role": "tool", "tool_call_id": call_id,
                                   "content": content})
             self.session.append({
@@ -247,11 +296,17 @@ class Harness:
                 self.messages, self.model, self.accounting, budget=self.budget)
         except Exception as error:  # compaction must never crash the turn
             self.out("[compact: failed (%s); continuing uncompacted]" % error)
+            self._auto_compact_failed_at = len(self.messages)
+            self._auto_compact_failed_this_turn = True
             return None
         if event is None:
             self.out("[compact: skipped (nothing safe to fold, summarizer "
                      "failed, or summary not shorter than the folded text)]")
+            self._auto_compact_failed_at = len(self.messages)
+            self._auto_compact_failed_this_turn = True
             return None
+        self._auto_compact_failed_at = None
+        self._auto_compact_failed_this_turn = False
         self.messages = messages
         self.session.append(event)
         self.out("[compact: folded %d messages, ~%d -> ~%d tokens]"

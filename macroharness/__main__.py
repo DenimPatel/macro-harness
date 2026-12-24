@@ -105,10 +105,13 @@ def build(args, model=None, trust_prompt=None, out=print):
             handle.write(GITIGNORE)
 
     policy_file = permissions.ensure_policy(state)
-    policy = permissions.load_policy(policy_file)
     interactive = not args.non_interactive
-    permissions.trust_policy(state, policy_file, prompt_fn=trust_prompt,
-                             interactive=interactive, out=out)
+    # Issue #29: trust_policy reads policy.json once and returns the policy
+    # parsed from those bytes; use that policy rather than re-reading the
+    # file here, so the rules enforced are the rules that were trusted.
+    policy = permissions.trust_policy(state, policy_file,
+                                      prompt_fn=trust_prompt,
+                                      interactive=interactive, out=out)
 
     console = permissions.Permissions(policy, policy_file, state_dir=state,
                                       interactive=interactive, out=out)

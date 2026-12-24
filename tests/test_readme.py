@@ -2,6 +2,7 @@
 
 import json
 import re
+import sys
 import unittest
 from pathlib import Path
 
@@ -49,6 +50,62 @@ class ReadmeMetaCommandTests(unittest.TestCase):
 
     def test_env_allow_is_documented(self):
         self.assertIn("env_allow", readme_text())
+
+
+class ReadmeAnatomyTests(unittest.TestCase):
+    """Anatomy line counts must stay within tolerance of ``wc -l``.
+
+    Tolerance: +/-10% of the actual count, or +/-15 lines, whichever
+    is larger (the line floor keeps tiny modules from flapping).
+    """
+
+    TOLERANCE_FRACTION = 0.10
+    TOLERANCE_LINES = 15
+
+    def anatomy_rows(self):
+        text = readme_text()
+        section = text[text.index("## Anatomy"):text.index("## ", text.index("## Anatomy") + 1)]
+        rows = re.findall(r"^\| `([^`]+)` \| ~(\d+) \|", section, re.MULTILINE)
+        self.assertTrue(rows, "README Anatomy table has no parseable rows")
+        return [(name, int(claimed)) for name, claimed in rows]
+
+    def test_anatomy_line_counts_match_wc_l_within_tolerance(self):
+        package = README.parent / "macroharness"
+        for name, claimed in self.anatomy_rows():
+            path = package / name
+            self.assertTrue(path.is_file(), "Anatomy row for missing module %s" % name)
+            actual = path.read_bytes().count(b"\n")  # wc -l counts newlines
+            tolerance = max(self.TOLERANCE_LINES, self.TOLERANCE_FRACTION * actual)
+            self.assertLessEqual(
+                abs(claimed - actual), tolerance,
+                "%s: README claims ~%d lines, wc -l says %d (tolerance +/-%.0f)"
+                % (name, claimed, actual, tolerance))
+
+    def test_anatomy_table_lists_every_package_module(self):
+        package = README.parent / "macroharness"
+        expected = {path.name for path in package.glob("*.py")
+                    if path.name != "__init__.py"}
+        self.assertEqual({name for name, _ in self.anatomy_rows()}, expected)
+
+
+class ReadmeTestCountTests(unittest.TestCase):
+    def test_readme_test_count_matches_discovered_suite(self):
+        text = readme_text()
+        cover = re.search(r"(\d+) tests cover:", text)
+        more = re.search(r"(\d+) more tests in `tests/test_readme\.py`", text)
+        total = re.search(r"\((\d+) total\)", text)
+        self.assertIsNotNone(cover, "README does not state how many tests cover the code")
+        self.assertIsNotNone(more, "README does not state the test_readme.py count")
+        self.assertIsNotNone(total, "README does not state the total test count")
+        readme_count = unittest.TestLoader().loadTestsFromModule(
+            sys.modules[__name__]).countTestCases()
+        suite = unittest.TestLoader().discover(
+            start_dir=str(README.parent / "tests"),
+            top_level_dir=str(README.parent))
+        discovered = suite.countTestCases()
+        self.assertEqual(int(more.group(1)), readme_count)
+        self.assertEqual(int(total.group(1)), discovered)
+        self.assertEqual(int(cover.group(1)), discovered - readme_count)
 
 
 if __name__ == "__main__":

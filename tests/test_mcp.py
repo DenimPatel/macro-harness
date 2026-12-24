@@ -156,6 +156,133 @@ class McpTests(unittest.TestCase):
         self.assertEqual([t["name"] for t in tools], ["echo"])
         self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
 
+    def test_malformed_tool_spec_is_skipped_and_valid_tool_registers(self):
+        # Issue #37 criterion 1: ["not-a-dict", {ok}] registers ok,
+        # prints an unavailable/skip line, raises nothing, leaks no child.
+        registry = Registry()
+        lines = []
+        config = {"servers": {"srv": fake_server_config("badtools")}}
+        opened = mcp_mod.load_servers(registry, config, self.root,
+                                      out=lines.append)
+        self.addCleanup(lambda: [s.close() for s in opened])
+        self.assertIsNotNone(registry.get("srv__ok"))
+        self.assertTrue(
+            any(line.startswith("mcp:") and "srv" in line
+                and ("unavailable" in line or "skip" in line)
+                for line in lines), lines)
+        self.assertEqual(len(opened), 1)
+        for server in opened:
+            server.close()
+            self.assertIsNotNone(server.process)
+            self.assertIsNotNone(server.process.poll())
+
+    def test_malformed_dict_tool_specs_are_skipped(self):
+        # Issue #37: dicts with a missing/invalid name (or non-dict
+        # entries) are skipped; a named tool with malformed optional
+        # fields still registers with defaults.
+        registry = Registry()
+        lines = []
+        config = {"servers": {"srv": fake_server_config("weirdtools")}}
+        opened = mcp_mod.load_servers(registry, config, self.root,
+                                      out=lines.append)
+        self.addCleanup(lambda: [s.close() for s in opened])
+        self.assertIsNotNone(registry.get("srv__ok2"))
+        self.assertIsNone(registry.get("srv__unknown"))
+        self.assertTrue(
+            any("skip" in line for line in lines), lines)
+
+    def test_namespaced_name_collision_keeps_first_tool(self):
+        # Issue #37 criterion 2: server "a" tool "b__c" and server
+        # "a__b" tool "c" both namespace to "a__b__c"; first wins.
+        registry = Registry()
+        lines = []
+        config = {"servers": {
+            "a": fake_server_config("first"),
+            "a__b": fake_server_config("second"),
+        }}
+        opened = mcp_mod.load_servers(registry, config, self.root,
+                                      out=lines.append)
+        self.addCleanup(lambda: [s.close() for s in opened])
+        tool = registry.get("a__b__c")
+        self.assertIsNotNone(tool)
+        self.assertEqual(tool.func(text="hi"), "from-first: hi")
+        self.assertTrue(
+            any(line.startswith("mcp:") and "collision" in line
+                and "a__b__c" in line for line in lines), lines)
+
+    def test_server_request_with_pending_id_is_not_mistaken_for_reply(self):
+        # Issue #34: a server-initiated request (id + method) reusing the
+        # pending id, plus a notification and a stale reply, before the
+        # real reply must not be mistaken for it; the real text wins.
+        server = McpServer("srv", fake_server_config("pingcollision"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
+
+    def test_structured_content_only_result_is_returned_as_json(self):
+        # Issue #33 criterion 1: {"structuredContent": {"answer": 42}}
+        # with no content must not be dropped; text contains 42.
+        server = McpServer("srv", fake_server_config("structured"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        result = server.call("echo", {"text": "hi"})
+        self.assertIn("42", result)
+        self.assertIn("answer", result)
+
+    def test_structured_content_alongside_content_is_returned(self):
+        server = McpServer("srv", fake_server_config("structuredpluscontent"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        result = server.call("echo", {"text": "hi"})
+        self.assertIn("hello", result)
+        self.assertIn("42", result)
+
+    def test_string_result_is_returned_without_crashing(self):
+        # Issue #33 criterion 2: a string result returns that string.
+        server = McpServer("srv", fake_server_config("stringresult"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
+
+    def test_non_dict_result_is_returned_as_json_without_crashing(self):
+        server = McpServer("srv", fake_server_config("listresult"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        self.assertEqual(server.call("echo", {"text": "hi"}), "[1, 2, 3]")
+
+    def test_non_dict_content_blocks_are_skipped(self):
+        # Issue #33 criterion 2: non-dict blocks are skipped, dict
+        # text blocks still returned, no exception.
+        server = McpServer("srv", fake_server_config("badblocks"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        result = server.call("echo", {"text": "hi"})
+        self.assertEqual(result, "hi")
+
+    def test_is_error_prefixing_preserved_for_bad_blocks(self):
+        server = McpServer("srv", fake_server_config("badblockserror"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        self.assertEqual(server.call("echo", {"text": "hi"}), "error: boom")
+
+    def test_is_error_prefixing_preserved_for_structured_content(self):
+        server = McpServer("srv", fake_server_config("structurederror"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        server.start()
+        result = server.call("echo", {"text": "hi"})
+        self.assertTrue(result.startswith("error:"))
+        self.assertIn("42", result)
+
+
+    def test_non_utf8_stdout_line_does_not_kill_reader(self):
+        # Issue #30: b"\\xff\\xfe not utf8\\n" before replies must not
+        # kill the reader thread / surface as a misleading EOF.
+        server = McpServer("srv", fake_server_config("badutf8"), self.root, timeout=5)
+        self.addCleanup(server.close)
+        tools = server.start()
+        self.assertEqual([t["name"] for t in tools], ["echo"])
+        self.assertEqual(server.call("echo", {"text": "hi"}), "echo: hi")
+
     def test_no_leaked_process_after_close(self):
         server = McpServer("flood", fake_server_config("flood"), self.root, timeout=5)
         server.start()

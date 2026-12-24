@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from macroharness.session import Session, messages_from_events, slugify
 
@@ -169,6 +170,36 @@ class SessionTests(unittest.TestCase):
             {"role": "user", "content": "hi"},
             {"role": "user", "content": "after"},
         ])
+
+    def test_create_twice_in_the_same_second_does_not_merge_logs(self):
+        # Freeze the clock at one instant: both creates see the same second
+        # (and the same microsecond), so only a collision-proof name differs.
+        with mock.patch("macroharness.session.time.time",
+                        return_value=1767225600.0), \
+             mock.patch("macroharness.session.time.strftime",
+                        return_value="20260101-120000"):
+            first = Session.create(self.sessions, "hello")
+            second = Session.create(self.sessions, "hello")
+        self.assertNotEqual(first.path, second.path)
+        first.append({"t": "user", "text": "first"})
+        second.append({"t": "user", "text": "second"})
+        self.assertEqual(first.events(), [{"t": "user", "text": "first"}])
+        self.assertEqual(second.events(), [{"t": "user", "text": "second"}])
+
+    def test_resume_latest_picks_the_newest_same_second_session(self):
+        with mock.patch("macroharness.session.time.time",
+                        return_value=1767225600.0), \
+             mock.patch("macroharness.session.time.strftime",
+                        return_value="20260101-120000"):
+            first = Session.create(self.sessions, "hello")
+            second = Session.create(self.sessions, "hello")
+        self.assertNotEqual(first.id, second.id)
+        first.append({"t": "user", "text": "first"})
+        second.append({"t": "user", "text": "second"})
+        latest = Session.resume(self.sessions, "latest")
+        self.assertEqual(latest.id, second.id)
+        self.assertEqual(latest.events(), [{"t": "user", "text": "second"}])
+        self.assertEqual(Session.resume(self.sessions, first.id).id, first.id)
 
     def test_events_are_json_lines(self):
         session = Session.create(self.sessions, "x")

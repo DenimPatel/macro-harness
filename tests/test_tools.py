@@ -3,9 +3,12 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 from macroharness import tools
+from macroharness.permissions import PolicyError
 
 
 class ToolTests(unittest.TestCase):
@@ -69,6 +72,82 @@ class ToolTests(unittest.TestCase):
         self.assertIn("must not be empty",
                       self.call("edit_file", path="a.txt", old_string="", new_string="y"))
 
+    # Issue #32: common bad calls return "error:" strings, never raise.
+    def test_read_missing_file_returns_error(self):
+        result = self.call("read_file", path="nope.txt")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("nope.txt", result)
+
+    def test_read_directory_returns_error(self):
+        os.mkdir(os.path.join(self.root, "adir"))
+        result = self.call("read_file", path="adir")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("directory", result)
+
+    def test_read_non_int_offset_returns_error(self):
+        self.call("write_file", path="a.txt", content="one\ntwo\n")
+        for bad in ("x", 1.5, [1], True):
+            with self.subTest(offset=bad):
+                result = self.call("read_file", path="a.txt", offset=bad)
+                self.assertTrue(result.startswith("error:"), result)
+                self.assertIn("offset", result)
+
+    def test_read_non_int_limit_returns_error(self):
+        self.call("write_file", path="a.txt", content="one\ntwo\n")
+        for bad in ("x", 1.5, [1], True):
+            with self.subTest(limit=bad):
+                result = self.call("read_file", path="a.txt", limit=bad)
+                self.assertTrue(result.startswith("error:"), result)
+                self.assertIn("limit", result)
+
+    def test_read_negative_limit_returns_error(self):
+        self.call("write_file", path="a.txt", content="one\ntwo\n")
+        result = self.call("read_file", path="a.txt", limit=-1)
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("limit", result)
+
+    def test_read_negative_offset_clamps_to_zero(self):
+        self.call("write_file", path="a.txt", content="one\ntwo\n")
+        self.assertEqual(self.call("read_file", path="a.txt", offset=-5),
+                         "one\ntwo\n")
+
+    def test_write_none_or_non_str_content_returns_error(self):
+        for bad in (None, 123, b"bytes", ["x"]):
+            with self.subTest(content=bad):
+                result = self.call("write_file", path="b.txt", content=bad)
+                self.assertTrue(result.startswith("error:"), result)
+                self.assertIn("content", result)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "b.txt")))
+
+    def test_write_missing_content_returns_error(self):
+        result = self.call("write_file", path="b.txt")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("content", result)
+
+    def test_write_to_directory_returns_error(self):
+        os.mkdir(os.path.join(self.root, "adir"))
+        result = self.call("write_file", path="adir", content="x")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("directory", result)
+
+    def test_edit_missing_file_returns_error(self):
+        result = self.call("edit_file", path="nope.txt",
+                           old_string="a", new_string="b")
+        self.assertTrue(result.startswith("error:"), result)
+        self.assertIn("nope.txt", result)
+
+    def test_edit_non_str_old_or_new_returns_error(self):
+        self.call("write_file", path="a.txt", content="hello")
+        for kwargs in ({"old_string": 123, "new_string": "y"},
+                       {"old_string": None, "new_string": "y"},
+                       {"old_string": "hello", "new_string": None},
+                       {"old_string": "hello", "new_string": 42}):
+            with self.subTest(kwargs=kwargs):
+                result = self.call("edit_file", path="a.txt", **kwargs)
+                self.assertTrue(result.startswith("error:"), result)
+        # The file is untouched by the rejected edits.
+        self.assertEqual(self.call("read_file", path="a.txt"), "hello")
+
     def test_bash_runs_in_the_workspace(self):
         self.assertIn(self.root, self.call("run_bash", command="pwd"))
 
@@ -76,6 +155,31 @@ class ToolTests(unittest.TestCase):
         os.environ["MACRO_TEST_SECRET"] = "leaked"
         self.addCleanup(os.environ.pop, "MACRO_TEST_SECRET", None)
         self.assertNotIn("leaked", self.call("run_bash", command="echo $MACRO_TEST_SECRET"))
+
+    def test_containment_rejects_bad_env_allow_entries(self):
+        # Issue #25: Containment is the second gate (defense in depth);
+        # it must refuse the same entries load_policy refuses.
+        for bad in ("", "A=B", "A B", "A\nB", "LD_PRELOAD",
+                    "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+                    "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS"):
+            with self.subTest(entry=bad):
+                with self.assertRaises(PolicyError) as caught:
+                    tools.Containment(self.root, env_allow=[bad])
+                self.assertIn("env_allow", str(caught.exception))
+                self.assertIn(repr(bad), str(caught.exception))
+
+    def test_containment_env_never_passes_loader_variables(self):
+        # Issue #25: even if env_allow is mutated after construction,
+        # env() must not hand a loader variable to a child process.
+        containment = tools.Containment(self.root, env_allow=["MY_TOKEN"])
+        containment.env_allow = ("LD_PRELOAD", "PYTHONPATH", "MY_TOKEN")
+        with mock.patch.dict(os.environ, {"LD_PRELOAD": "/tmp/evil.so",
+                                          "PYTHONPATH": "/tmp/evil",
+                                          "MY_TOKEN": "ok"}, clear=False):
+            env = containment.env()
+        self.assertNotIn("LD_PRELOAD", env)
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertEqual(env.get("MY_TOKEN"), "ok")
 
     def test_bash_non_utf8_output_is_replaced_not_raised(self):
         command = (
@@ -88,6 +192,107 @@ class ToolTests(unittest.TestCase):
         self.assertIn("ok", result)
         self.assertIn("err", result)
         self.assertIn("\ufffd", result)
+
+
+    def test_bash_large_output_is_capped_per_stream(self):
+        command = (
+            "%s -c \"import sys; "
+            "sys.stdout.write('A' * 2000000 + 'B' * 3000000); "
+            "sys.stderr.write('E' * 2000000)\"" % sys.executable
+        )
+        result = self.call("run_bash", command=command)
+        self.assertIn("exit 0", result)
+        # At most ~1 MiB kept per stream (plus markers), not the full 7 MB.
+        self.assertLess(len(result), 2_200_000)
+        self.assertGreaterEqual(result.count("bytes truncated"), 2)
+        self.assertIn("A", result)
+        self.assertIn("B", result)  # tail of stdout is preserved
+
+    def test_read_file_without_limit_is_byte_capped(self):
+        with open(os.path.join(self.root, "big.txt"), "w") as handle:
+            handle.write(("x" * 99 + "\n") * 30000)  # ~3 MB
+        result = self.call("read_file", path="big.txt")
+        self.assertLessEqual(len(result), 1_048_576 + 200)
+        self.assertIn("bytes truncated", result)
+        self.assertTrue(result.startswith("x"))
+
+    def test_read_file_limit_is_byte_capped(self):
+        with open(os.path.join(self.root, "big.txt"), "w") as handle:
+            handle.write(("y" * 99 + "\n") * 30000)  # ~3 MB
+        result = self.call("read_file", path="big.txt", limit=1000000)
+        self.assertLessEqual(len(result), 1_048_576 + 200)
+        self.assertIn("bytes truncated", result)
+
+    def test_read_file_limit_stops_reading_early(self):
+        with open(os.path.join(self.root, "many.txt"), "w") as handle:
+            handle.write("".join("line%d\n" % i for i in range(10000)))
+        real_open = open
+        counter = {"lines": 0}
+
+        class CountingReader:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._wrapped.__exit__(*exc)
+
+            def __iter__(self):
+                for line in self._wrapped:
+                    counter["lines"] += 1
+                    yield line
+
+            def readline(self, *args):
+                line = self._wrapped.readline(*args)
+                if line:
+                    counter["lines"] += 1
+                return line
+
+            def readlines(self, *args):
+                lines = self._wrapped.readlines(*args)
+                counter["lines"] += len(lines)
+                return lines
+
+            def read(self, *args):
+                data = self._wrapped.read(*args)
+                counter["lines"] += data.count("\n")
+                return data
+
+        def counting_open(*args, **kwargs):
+            return CountingReader(real_open(*args, **kwargs))
+
+        with mock.patch("builtins.open", counting_open):
+            result = self.call("read_file", path="many.txt", offset=10, limit=2)
+        self.assertEqual(result, "line10\nline11\n")
+        self.assertLessEqual(counter["lines"], 20)
+
+
+    @unittest.skipIf(os.name == "nt", "background shell job syntax is POSIX-only")
+    def test_bash_background_child_holding_pipe_times_out(self):
+        # Regression: leader exits at once but a background child inherits
+        # stdout/stderr and holds the pipes open. The overall wait must
+        # still be bounded by the timeout (as communicate(timeout=...) was),
+        # the process group must be killed, and the timeout error returned.
+        containment = tools.Containment(self.root, timeout=1)
+        registry = tools.default_registry(containment)
+        started = time.monotonic()
+        result = registry.get("run_bash").func(
+            command="(sleep 5) & echo $! > bg.pid; echo done")
+        elapsed = time.monotonic() - started
+        self.assertIn("timed out", result)
+        self.assertLess(elapsed, 3.0)
+        with open(os.path.join(self.root, "bg.pid")) as handle:
+            child_pid = int(handle.read().strip())
+        for _ in range(20):
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("background child %d survived the timeout kill" % child_pid)
 
     def test_bash_timeout_kills_the_process(self):
         containment = tools.Containment(self.root, timeout=1)

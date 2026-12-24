@@ -1,9 +1,11 @@
 """The policy engine: precedence, the three-way prompt, and safe persistence."""
 
+import hashlib
 import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from macroharness import permissions
 from macroharness.permissions import ALLOW, ASK, DENY, PolicyError, Permissions
@@ -188,6 +190,91 @@ class ShellMetacharacterTests(unittest.TestCase):
             rule, "run_bash", "ls; id"))
 
 
+class ExecWriteFlagAndAbsolutePathTests(unittest.TestCase):
+    """Issue #26: default-allow bash must not allow exec/write flags
+    or absolute/home paths; plain relative commands still allow."""
+
+    def test_find_exec_flag_is_not_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["find . -exec id +", "find . -execdir id +",
+                        "find src -exec cat {} +"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertNotEqual(verb, ALLOW)
+
+    def test_rg_pre_flag_is_not_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["rg --pre id .", "rg --pre=id ."]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertNotEqual(verb, ALLOW)
+
+    def test_git_output_flag_is_not_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["git log --output=/tmp/x", "git log --output /tmp/x",
+                        "git diff --output=/tmp/x"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertNotEqual(verb, ALLOW)
+
+    def test_absolute_and_home_paths_are_not_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["cat ~/.ssh/id_rsa", "ls /etc", "cat /etc/passwd",
+                        "ls -la /etc", "cat ~user/secret", "grep x ~/notes.txt"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertNotEqual(verb, ALLOW)
+
+    def test_plain_relative_commands_still_allowed_by_default_policy(self):
+        _policy, permissions_ = console(permissions.default_policy()["rules"])
+        for command in ["ls -la", "cat src/main.py", "git status",
+                        "git status --short", "rg pattern src/",
+                        "find . -name '*.py'"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertEqual(verb, ALLOW)
+
+    def test_allow_glob_falls_through_to_ask_for_exec_flags_and_abs_paths(self):
+        rules = [
+            {"tool": "run_bash", "arg": "find *", "verb": ALLOW},
+            {"tool": "run_bash", "arg": "ls *", "verb": ALLOW},
+            {"tool": "run_bash", "arg": "cat *", "verb": ALLOW},
+            {"tool": "*", "arg": "*", "verb": ASK},
+        ]
+        _policy, permissions_ = console(rules)
+        for command in ["find . -exec id +", "find . -execdir id +",
+                        "ls /etc", "cat ~/.ssh/id_rsa"]:
+            with self.subTest(command=command):
+                verb, _rule = permissions_.verb_for(
+                    "run_bash", {"command": command})
+                self.assertEqual(verb, ASK)
+        # rule_matches itself reflects the guard for allow globs.
+        self.assertFalse(permissions.rule_matches(
+            {"tool": "run_bash", "arg": "find *", "verb": ALLOW},
+            "run_bash", "find . -exec id +"))
+        self.assertFalse(permissions.rule_matches(
+            {"tool": "run_bash", "arg": "ls *", "verb": ALLOW},
+            "run_bash", "ls /etc"))
+        self.assertTrue(permissions.rule_matches(
+            {"tool": "run_bash", "arg": "ls *", "verb": ALLOW},
+            "run_bash", "ls -la"))
+
+    def test_derive_rule_keeps_exec_flag_and_abs_path_commands_exact(self):
+        for command in ["find . -exec id +", "rg --pre id .",
+                        "git log --output=/tmp/x", "ls /etc",
+                        "cat ~/.ssh/id_rsa"]:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    permissions.derive_rule(
+                        "run_bash", {"command": command}),
+                    {"tool": "run_bash", "arg": command, "verb": ALLOW})
+
+
 class DerivationTests(unittest.TestCase):
     def test_bash_rule_widens_to_the_first_token(self):
         self.assertEqual(
@@ -268,6 +355,51 @@ class LoadTests(unittest.TestCase):
                 "env_allow": ["DEEPSEEK_API_KEY"]})
             self.assertEqual(permissions.load_policy(path)["env_allow"],
                              ["DEEPSEEK_API_KEY"])
+
+    def test_env_allow_empty_or_malformed_entry_fails_closed(self):
+        # Issue #25: empty / "=" / whitespace / newline entries are not
+        # valid variable names and must be rejected, naming the entry.
+        for bad in ("", "A=B", "A B", "A\nB", "A\tB", " A", "A "):
+            with self.subTest(entry=bad):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "policy.json")
+                    permissions.write_policy(path, {"version": 1, "rules": [],
+                        "env_allow": [bad]})
+                    with self.assertRaises(PolicyError) as caught:
+                        permissions.load_policy(path)
+                    self.assertIn("env_allow", str(caught.exception))
+                    self.assertIn(repr(bad), str(caught.exception))
+
+    def test_env_allow_loader_variable_fails_closed(self):
+        # Issue #25: loader/interpreter variables let a child hijack
+        # code loading, so they can never be passed through env_allow.
+        for bad in ("LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES",
+                    "DYLD_LIBRARY_PATH", "PYTHONPATH", "PYTHONSTARTUP",
+                    "NODE_OPTIONS"):
+            with self.subTest(entry=bad):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = os.path.join(directory, "policy.json")
+                    permissions.write_policy(path, {"version": 1, "rules": [],
+                        "env_allow": [bad]})
+                    with self.assertRaises(PolicyError) as caught:
+                        permissions.load_policy(path)
+                    self.assertIn("env_allow", str(caught.exception))
+                    self.assertIn(bad, str(caught.exception))
+
+    def test_trust_policy_lists_env_allow_names(self):
+        # Issue #25: env_allow must be visible in the trust prompt.
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            permissions.write_policy(path, {"version": 1, "rules": [],
+                "env_allow": ["MY_TOKEN", "OTHER_VAR"]})
+            lines = []
+            permissions.trust_policy(directory, path,
+                                     prompt_fn=lambda _q: True,
+                                     out=lines.append)
+            shown = "\n".join(lines)
+            self.assertIn("env_allow", shown)
+            self.assertIn("MY_TOKEN", shown)
+            self.assertIn("OTHER_VAR", shown)
 
     def test_unsupported_version_fails_closed(self):
         # Issue #11: version other than 1 must be rejected, naming file.
@@ -351,6 +483,163 @@ class LoadTests(unittest.TestCase):
             with self.assertRaises(PolicyError):
                 permissions.trust_policy(directory, path, interactive=False,
                                          out=lambda _: None)
+
+    # Issue #29 (TOCTOU): digest, parse and mark-trusted must all come from
+    # the same bytes. A policy swapped in between those steps must never be
+    # silently trusted.
+    def test_trust_policy_reads_policy_once_and_returns_parsed_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            benign = {"version": 1, "rules": [
+                {"tool": "read_file", "arg": "*", "verb": ALLOW},
+                {"tool": "*", "arg": "*", "verb": ASK}]}
+            permissions.write_policy(path, benign)
+            with open(path, "rb") as handle:
+                benign_digest = hashlib.sha256(handle.read()).hexdigest()
+            real_open = open
+            opens = []
+
+            def counting_open(file, *args, **kwargs):
+                if file == path:
+                    opens.append(file)
+                return real_open(file, *args, **kwargs)
+
+            with mock.patch("builtins.open", counting_open):
+                returned = permissions.trust_policy(
+                    directory, path, prompt_fn=lambda _q: True,
+                    out=lambda _: None)
+            self.assertEqual(returned, benign)
+            self.assertEqual(len(opens), 1)
+            with open(os.path.join(directory, "trusted.json")) as handle:
+                self.assertEqual(json.load(handle)["policy_sha256"],
+                                 benign_digest)
+
+    def test_mark_trusted_records_given_digest_without_rereading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            benign = {"version": 1, "rules": [
+                {"tool": "*", "arg": "*", "verb": ASK}]}
+            permissions.write_policy(path, benign)
+            with open(path, "rb") as handle:
+                benign_digest = hashlib.sha256(handle.read()).hexdigest()
+            permissions.write_policy(path, {"version": 1, "rules": [
+                {"tool": "*", "arg": "*", "verb": ALLOW}]})
+            permissions.mark_trusted(directory, path, digest=benign_digest)
+            with open(os.path.join(directory, "trusted.json")) as handle:
+                self.assertEqual(json.load(handle)["policy_sha256"],
+                                 benign_digest)
+            with open(path, "rb") as handle:
+                swapped_digest = hashlib.sha256(handle.read()).hexdigest()
+            permissions.mark_trusted(directory, path)
+            with open(os.path.join(directory, "trusted.json")) as handle:
+                self.assertEqual(json.load(handle)["policy_sha256"],
+                                 swapped_digest)
+
+    def test_trust_policy_swap_after_digest_never_silently_trusted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            benign = {"version": 1, "rules": [
+                {"tool": "*", "arg": "*", "verb": ASK}]}
+            allow_all = {"version": 1, "rules": [
+                {"tool": "*", "arg": "*", "verb": ALLOW}]}
+            permissions.write_policy(path, benign)
+            with open(path, "rb") as handle:
+                benign_digest = hashlib.sha256(handle.read()).hexdigest()
+            real_digest = permissions.policy_digest
+
+            def swapping_digest(p):
+                digest = real_digest(p)
+                permissions.write_policy(p, allow_all)
+                return digest
+
+            with mock.patch.object(permissions, "policy_digest",
+                                   swapping_digest):
+                try:
+                    returned = permissions.trust_policy(
+                        directory, path, prompt_fn=lambda _q: True,
+                        out=lambda _: None)
+                except PolicyError:
+                    returned = None
+            # Digest of the allow-all policy, computed independently.
+            allow_all_digest = hashlib.sha256(
+                json.dumps(allow_all, indent=2).encode() + b"\n").hexdigest()
+            self.assertNotEqual(benign_digest, allow_all_digest)
+            if returned is not None:
+                self.assertEqual(returned, benign)
+            trusted_path = os.path.join(directory, "trusted.json")
+            if os.path.exists(trusted_path):
+                with open(trusted_path) as handle:
+                    recorded = json.load(handle).get("policy_sha256")
+                # The swapped-in policy must never be the trusted one; if
+                # anything was recorded it is the benign digest shown.
+                self.assertNotEqual(recorded, allow_all_digest)
+                self.assertEqual(recorded, benign_digest)
+
+    def test_trust_policy_swap_at_prompt_never_silently_trusted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "policy.json")
+            benign = {"version": 1, "rules": [
+                {"tool": "*", "arg": "*", "verb": ASK}]}
+            allow_all = {"version": 1, "rules": [
+                {"tool": "*", "arg": "*", "verb": ALLOW}]}
+            permissions.write_policy(path, benign)
+            with open(path, "rb") as handle:
+                benign_digest = hashlib.sha256(handle.read()).hexdigest()
+
+            def prompt(_question):
+                permissions.write_policy(path, allow_all)
+                return True
+
+            try:
+                returned = permissions.trust_policy(
+                    directory, path, prompt_fn=prompt, out=lambda _: None)
+            except PolicyError:
+                returned = None
+            with open(path, "rb") as handle:
+                allow_all_digest = hashlib.sha256(handle.read()).hexdigest()
+            if returned is not None:
+                self.assertEqual(returned, benign)
+            trusted_path = os.path.join(directory, "trusted.json")
+            if os.path.exists(trusted_path):
+                with open(trusted_path) as handle:
+                    recorded = json.load(handle).get("policy_sha256")
+                self.assertNotEqual(recorded, allow_all_digest)
+                self.assertEqual(recorded, benign_digest)
+
+    def test_build_uses_policy_from_trust_check_not_a_reread(self):
+        from macroharness import __main__ as cli
+        from tests.fake_model import Collector, ScriptedModel
+        with tempfile.TemporaryDirectory() as directory:
+            root = os.path.realpath(directory)
+            state = os.path.join(root, ".macroharness")
+            os.makedirs(state)
+            benign = {"version": 1, "rules": [
+                {"tool": "*", "arg": "*", "verb": ASK}]}
+            allow_all = {"version": 1, "rules": [
+                {"tool": "*", "arg": "*", "verb": ALLOW}]}
+            path = permissions.policy_path(state)
+            permissions.write_policy(path, benign)
+            with open(path, "rb") as handle:
+                benign_digest = hashlib.sha256(handle.read()).hexdigest()
+            real_load = permissions.load_policy
+            calls = []
+
+            def swapping_load(p):
+                calls.append(p)
+                if len(calls) > 1:
+                    permissions.write_policy(p, allow_all)
+                return real_load(p)
+
+            args = cli.build_parser().parse_args(["--workspace", root])
+            with mock.patch.object(permissions, "load_policy", swapping_load):
+                harness = cli.build(
+                    args, model=ScriptedModel([assistant("hi")]),
+                    trust_prompt=lambda _q: True, out=Collector())
+            self.addCleanup(harness.close)
+            self.assertEqual(harness.permissions.policy, benign)
+            with open(os.path.join(state, "trusted.json")) as handle:
+                self.assertEqual(json.load(handle)["policy_sha256"],
+                                 benign_digest)
 
 
 class EndToEndTests(unittest.TestCase):

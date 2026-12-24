@@ -57,7 +57,13 @@ class McpServer:
         self.process = subprocess.Popen(
             command, cwd=self.root, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, bufsize=1,
+            # Issue #30: decode tolerantly. Strict decoding raised
+            # UnicodeDecodeError (a ValueError) in _read_stdout on one
+            # non-UTF-8 byte, killing the reader and surfacing as a
+            # misleading EOF. With "replace" the bad line becomes
+            # U+FFFD-laden text, fails JSON parsing, and is skipped
+            # like any other non-JSON line; valid replies still parse.
+            text=True, bufsize=1, encoding="utf-8", errors="replace",
         )
         self._stdout_thread = threading.Thread(target=self._read_stdout, daemon=True)
         self._stdout_thread.start()
@@ -171,12 +177,18 @@ class McpServer:
                                 "while waiting for %s" % method))
                         if not isinstance(message, dict):
                             continue
-                        if message.get("id") == request_id:
+                        if message.get("id") == request_id and "method" not in message:
                             break
                     else:
                         continue
                 if not isinstance(message, dict):
                     continue  # non-object line; not a JSON-RPC message
+                if "method" in message:
+                    # Issue #34: a server-initiated request (it carries a
+                    # method) is not a reply, even when its id collides
+                    # with the pending request id. Skip it and keep
+                    # waiting for the real reply.
+                    continue
                 if message.get("id") != request_id:
                     continue  # a notification or a stale reply
                 if message.get("error"):
@@ -188,13 +200,35 @@ class McpServer:
 
     def call(self, tool_name, arguments):
         result = self._request("tools/call",
-                               {"name": tool_name, "arguments": arguments}) or {}
+                               {"name": tool_name, "arguments": arguments})
+        # Issue #33: a result need not be an object. A string result is
+        # returned as-is; any other non-object (list, number, ...) is
+        # JSON-encoded; None (no result) stays empty, as before.
+        if isinstance(result, str):
+            return result
+        if result is None:
+            return ""
+        if not isinstance(result, dict):
+            return json.dumps(result)
         parts = []
-        for block in result.get("content") or []:
+        content = result.get("content")
+        if isinstance(content, dict):
+            content = [content]
+        elif not isinstance(content, list):
+            content = []
+        for block in content:
+            # Issue #33: non-object content blocks are skipped, not fatal.
+            if not isinstance(block, dict):
+                continue
             if block.get("type") == "text":
-                parts.append(block.get("text") or "")
+                value = block.get("text") or ""
+                parts.append(value if isinstance(value, str)
+                             else json.dumps(value))
             else:
                 parts.append(json.dumps(block))
+        # Issue #33: structuredContent-only results must not be dropped.
+        if result.get("structuredContent") is not None:
+            parts.append(json.dumps(result["structuredContent"]))
         text = "\n".join(parts)
         if result.get("isError"):
             return "error: %s" % text
@@ -225,16 +259,33 @@ class McpServer:
 
 
 def _as_tool(server, spec):
-    name = "%s__%s" % (server.name, spec.get("name", "unknown"))
-    read_only = bool((spec.get("annotations") or {}).get("readOnlyHint"))
+    # Issue #37: a malformed tool spec must not crash load_servers (which
+    # used to leak the started server process). Raise ValueError here;
+    # the caller skips the tool and carries on with the rest.
+    if not isinstance(spec, dict):
+        raise ValueError("tool spec must be an object, got %r" % (spec,))
+    tool_name = spec.get("name")
+    if not isinstance(tool_name, str) or not tool_name:
+        raise ValueError("tool spec has no valid 'name': %r" % (spec,))
+    name = "%s__%s" % (server.name, tool_name)
+    annotations = spec.get("annotations")
+    if not isinstance(annotations, dict):
+        annotations = {}
+    read_only = bool(annotations.get("readOnlyHint"))
+    description = spec.get("description")
+    if not isinstance(description, str):
+        description = ""
+    parameters = spec.get("inputSchema")
+    if not isinstance(parameters, dict):
+        parameters = {"type": "object", "properties": {}}
 
     def call(**arguments):
-        return server.call(spec.get("name"), arguments)
+        return server.call(tool_name, arguments)
 
     return Tool(
         name,
-        (spec.get("description") or "")[:DESCRIPTION_LIMIT],
-        spec.get("inputSchema") or {"type": "object", "properties": {}},
+        description[:DESCRIPTION_LIMIT],
+        parameters,
         call,
         read_only=read_only,
     )
@@ -272,8 +323,32 @@ def load_servers(registry, config, root, out=print, attempts=2):
                     out("mcp: %s unavailable: %s" % (name, error))
         if tools is None:
             continue
-        for spec_tool in tools:
-            registry.register(_as_tool(server, spec_tool))
+        # Issue #37: registration is fail-soft per tool. A malformed spec
+        # is skipped (the server stays up for its valid tools), and a
+        # namespaced name collision keeps the first tool registered
+        # instead of silently overwriting it (tools.Registry.register
+        # overwrites by design, so the check lives here).
+        registered = 0
+        try:
+            for spec_tool in tools:
+                try:
+                    tool = _as_tool(server, spec_tool)
+                except Exception as error:
+                    out("mcp: %s unavailable: skipping malformed tool %r: %s"
+                        % (name, spec_tool, error))
+                    continue
+                if registry.get(tool.name) is not None:
+                    out("mcp: %s: tool name collision: %s already "
+                        "registered; skipping %s from %s"
+                        % (name, tool.name, tool.name, name))
+                    continue
+                registry.register(tool)
+                registered += 1
+        except Exception as error:
+            # Never leak a started server on an unexpected failure.
+            server.close()
+            out("mcp: %s unavailable: %s" % (name, error))
+            continue
         opened.append(server)
-        out("mcp: %s -> %d tool(s)" % (name, len(tools)))
+        out("mcp: %s -> %d tool(s)" % (name, registered))
     return opened
